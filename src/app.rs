@@ -11,7 +11,8 @@ use crate::encoder::discovery;
 use crate::storage::{self, AppPaths, AppSettings, DEFAULT_MIN_FREE_BYTES};
 use crate::ui::{self, SourcesUiState, UiAction};
 use crate::utils::{
-    AppSnapshot, ComMtaGuard, EncoderStatus, NavView, SelectedSource, UiCommand,
+    AppSnapshot, CaptureMetrics, CaptureStatus, ComMtaGuard, EncoderStatus, NavView,
+    SelectedSource, UiCommand,
 };
 
 /// Internal coordinator commands sent from the STA UI thread to the MTA Tokio worker.
@@ -57,6 +58,9 @@ impl UniversalRecorderApp {
             selected_window_missing: false,
             enumeration_in_flight: false,
             last_enumerated_at: None,
+            capture_status: CaptureStatus::Available,
+            capture_metrics: CaptureMetrics::default(),
+            preview_enabled: true,
         }
     }
 
@@ -346,6 +350,15 @@ async fn run_coordinator_loop(
                     guard.selected_window_missing = false;
                 }
                 notify_ui(&ui_ctx_slot);
+            }
+            CoordinatorCommand::Ui(UiCommand::SetPreviewEnabled(enabled)) => {
+                if let Ok(mut guard) = snapshot.write() {
+                    guard.preview_enabled = enabled;
+                }
+                notify_ui(&ui_ctx_slot);
+            }
+            CoordinatorCommand::Ui(UiCommand::RestoreMinimizedWindow(_window_id)) => {
+                // Handled in Wave 3 coordinator integration.
             }
             CoordinatorCommand::Ui(UiCommand::ValidateOutputDir(dir)) => {
                 run_disk_validation(&dir, &snapshot, &ui_ctx_slot);

@@ -9,7 +9,8 @@ pub use com::{ComMtaGuard, WinrtMtaGuard};
 pub use errors::{AppError, DiscoveryError, StorageError};
 pub use logging::{init_logging, install_panic_hook};
 pub use types::{
-    AppSnapshot, DiskCheckStatus, DiscoveryReport, DisplaySourceInfo, DisplayTarget,
-    EncoderCapability, EncoderStatus, IconBitmap, NavView, SelectedSource, SourceRect, ThemeMode,
-    UiCommand, WindowCompatibility, WindowId, WindowSourceInfo,
+    ActiveBackend, AppSnapshot, CaptureMetrics, CaptureStatus, DiskCheckStatus, DiscoveryReport,
+    DisplaySourceInfo, DisplayTarget, EncoderCapability, EncoderStatus, IconBitmap, NavView,
+    PreviewFrame, SelectedSource, SourceRect, ThemeMode, UiCommand, WindowCompatibility, WindowId,
+    WindowSourceInfo,
 };

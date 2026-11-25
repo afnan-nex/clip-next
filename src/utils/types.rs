@@ -178,8 +178,76 @@ pub struct DiskCheckStatus {
     pub message: String,
 }
 
-/// Immutable state snapshot published from background coordinator to the UI thread.
+/// Live capture health and readiness status across all 6 canonical states (CAP-04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum CaptureStatus {
+    #[default]
+    Available,
+    Active,
+    Limited,
+    Frozen,
+    Unsupported,
+    Interrupted,
+}
+
+impl CaptureStatus {
+    /// Human-readable status badge label.
+    pub fn label(&self) -> &'static str {
+        match self {
+            CaptureStatus::Available => "Available",
+            CaptureStatus::Active => "Active",
+            CaptureStatus::Limited => "Limited",
+            CaptureStatus::Frozen => "Frozen",
+            CaptureStatus::Unsupported => "Unsupported",
+            CaptureStatus::Interrupted => "Interrupted",
+        }
+    }
+}
+
+/// Active native capture backend currently driving the session (D-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ActiveBackend {
+    #[default]
+    None,
+    Wgc,
+    Dxgi,
+    PrintWindow,
+}
+
+impl ActiveBackend {
+    /// Human-readable backend label.
+    pub fn label(&self) -> &'static str {
+        match self {
+            ActiveBackend::None => "None",
+            ActiveBackend::Wgc => "WGC",
+            ActiveBackend::Dxgi => "DXGI",
+            ActiveBackend::PrintWindow => "PrintWindow",
+        }
+    }
+}
+
+/// Live capture telemetry exposed to Dashboard and Capture Sources (D-05).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CaptureMetrics {
+    pub capture_fps: f32,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub active_backend: ActiveBackend,
+    pub last_fresh_frame_ms: Option<u64>,
+    pub dropped_frames: u64,
+    pub restore_suggested: bool,
+}
+
+/// Downscaled unmultiplied RGBA32 frame ready for single-slot `egui::TextureHandle::set`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Immutable state snapshot published from background coordinator to the UI thread.
+#[derive(Debug, Clone, PartialEq)]
 pub struct AppSnapshot {
     pub current_view: NavView,
     pub storage_mode_label: String,
@@ -200,6 +268,9 @@ pub struct AppSnapshot {
     pub selected_window_missing: bool,
     pub enumeration_in_flight: bool,
     pub last_enumerated_at: Option<String>,
+    pub capture_status: CaptureStatus,
+    pub capture_metrics: CaptureMetrics,
+    pub preview_enabled: bool,
 }
 
 /// Commands dispatched from the UI thread to the background coordinator.
@@ -210,6 +281,8 @@ pub enum UiCommand {
     SelectView(NavView),
     RefreshSources,
     SelectSource(SelectedSource),
+    SetPreviewEnabled(bool),
+    RestoreMinimizedWindow(WindowId),
     Shutdown,
 }
 
@@ -241,5 +314,26 @@ mod tests {
         assert_send_sync::<UiCommand>();
         assert_send_sync::<DiscoveryReport>();
         assert_send_sync::<DiskCheckStatus>();
+        assert_send_sync::<CaptureStatus>();
+        assert_send_sync::<ActiveBackend>();
+        assert_send_sync::<CaptureMetrics>();
+        assert_send_sync::<PreviewFrame>();
+    }
+
+    #[test]
+    fn capture_status_and_backend_labels() {
+        assert_eq!(CaptureStatus::default(), CaptureStatus::Available);
+        assert_eq!(CaptureStatus::Available.label(), "Available");
+        assert_eq!(CaptureStatus::Active.label(), "Active");
+        assert_eq!(CaptureStatus::Limited.label(), "Limited");
+        assert_eq!(CaptureStatus::Frozen.label(), "Frozen");
+        assert_eq!(CaptureStatus::Unsupported.label(), "Unsupported");
+        assert_eq!(CaptureStatus::Interrupted.label(), "Interrupted");
+
+        assert_eq!(ActiveBackend::default(), ActiveBackend::None);
+        assert_eq!(ActiveBackend::None.label(), "None");
+        assert_eq!(ActiveBackend::Wgc.label(), "WGC");
+        assert_eq!(ActiveBackend::Dxgi.label(), "DXGI");
+        assert_eq!(ActiveBackend::PrintWindow.label(), "PrintWindow");
     }
 }
