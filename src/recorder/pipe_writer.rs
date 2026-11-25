@@ -10,6 +10,7 @@ use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::process::{Child, Command};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -137,6 +138,32 @@ impl NamedPipeVideoWriter {
         frame_queue_limit: usize,
         output_args: Vec<String>,
     ) -> Result<Self, String> {
+        Self::start_with_cancel(
+            ffmpeg_exe,
+            pipe_w,
+            pipe_h,
+            fps,
+            frame_queue_limit,
+            output_args,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Cancellable variant of [`Self::start`] that aborts FFmpeg startup immediately if
+    /// `cancel_token` is triggered (e.g. during application shutdown).
+    pub async fn start_with_cancel(
+        ffmpeg_exe: &Path,
+        pipe_w: u32,
+        pipe_h: u32,
+        fps: u32,
+        frame_queue_limit: usize,
+        output_args: Vec<String>,
+        cancel_token: CancellationToken,
+    ) -> Result<Self, String> {
+        if cancel_token.is_cancelled() {
+            return Err("Recording startup cancelled".to_owned());
+        }
         let seq = NEXT_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
         let pipe_name = format!(r"\\.\pipe\ur_video_{}_{}", std::process::id(), seq);
 
@@ -218,7 +245,7 @@ impl NamedPipeVideoWriter {
             })
         });
 
-        // Race pipe connection against early FFmpeg exit and startup timeout so we never deadlock.
+        // Race pipe connection against early FFmpeg exit, cancellation, and startup timeout so we never deadlock.
         let connect_result = tokio::select! {
             res = tokio::time::timeout(PIPE_CONNECT_TIMEOUT, server.connect()) => {
                 match res {
@@ -230,6 +257,9 @@ impl NamedPipeVideoWriter {
             status = child.wait() => {
                 let code = status.ok().and_then(|s| s.code());
                 Err(format!("ffmpeg.exe exited early during startup (exit code {code:?})"))
+            }
+            _ = cancel_token.cancelled() => {
+                Err("Recording startup cancelled".to_owned())
             }
         };
 
@@ -252,7 +282,19 @@ impl NamedPipeVideoWriter {
 
         // Brief post-connect health check: FFmpeg validates output encoders (e.g. NVENC/QSV/AMF)
         // right after opening the input pipe and may exit immediately on init failure.
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(120)) => {}
+            _ = cancel_token.cancelled() => {
+                let _ = child.kill().await;
+                if let Some(t) = stdout_task {
+                    let _ = t.await;
+                }
+                if let Some(t) = stderr_task {
+                    let _ = t.await;
+                }
+                return Err("Recording startup cancelled".to_owned());
+            }
+        }
         if let Ok(Some(status)) = child.try_wait() {
             if let Some(t) = stdout_task {
                 let _ = t.await;

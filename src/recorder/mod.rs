@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::storage::{RecordingSettings, validate_output_directory};
 use crate::utils::{DiscoveryReport, QpcClock};
@@ -105,6 +106,14 @@ impl RecordingSessionHandle {
     /// Validate storage/settings, resolve encoder chain (with automatic startup HW->SW fallback),
     /// spawn `NamedPipeVideoWriter` + `ur-pacer` thread, and enter `RecordingState::Recording`.
     pub async fn start(config: RecordingSessionConfig) -> Result<Self, String> {
+        Self::start_with_cancel(config, CancellationToken::new()).await
+    }
+
+    /// Cancellable variant of [`Self::start`] that aborts FFmpeg startup if `cancel_token` fires.
+    pub async fn start_with_cancel(
+        config: RecordingSessionConfig,
+        cancel_token: CancellationToken,
+    ) -> Result<Self, String> {
         let container = ContainerFormat::from_setting(&config.settings.format);
         let codec = VideoCodec::from_setting(&config.settings.video_codec);
         validate_container_codec(container, codec)?;
@@ -150,6 +159,10 @@ impl RecordingSessionHandle {
         let mut remaining_encoders: Vec<String> = Vec::new();
 
         for (idx, encoder_id) in encoder_chain.iter().enumerate() {
+            if cancel_token.is_cancelled() {
+                last_startup_err = "Recording startup cancelled".to_owned();
+                break;
+            }
             let encode_cfg = RecordingEncodeConfig {
                 encoder_id,
                 container,
@@ -166,13 +179,14 @@ impl RecordingSessionHandle {
             };
             let output_args = build_ffmpeg_output_args(&encode_cfg)?;
 
-            match NamedPipeVideoWriter::start(
+            match NamedPipeVideoWriter::start_with_cancel(
                 &config.ffmpeg_exe,
                 pipe_w,
                 pipe_h,
                 fps,
                 config.frame_queue_limit,
                 output_args,
+                cancel_token.clone(),
             )
             .await
             {
@@ -202,6 +216,9 @@ impl RecordingSessionHandle {
                         "Encoder failed during startup"
                     );
                     last_startup_err = err;
+                    if cancel_token.is_cancelled() {
+                        break;
+                    }
                 }
             }
         }
@@ -282,6 +299,7 @@ impl RecordingSessionHandle {
             ffmpeg_pid.clone(),
             status.clone(),
             cmd_rx,
+            cancel_token,
         ));
 
         Ok(Self {
@@ -426,6 +444,7 @@ async fn run_session_loop(
     ffmpeg_pid: Arc<AtomicU32>,
     status: Arc<Mutex<RecordingSessionStatus>>,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
+    cancel_token: CancellationToken,
 ) {
     let container = fallback_ctx.container;
     let mut poll_interval = tokio::time::interval(Duration::from_millis(50));
@@ -485,13 +504,14 @@ async fn run_session_loop(
                                 output_path: &paths.part_path,
                             };
                             if let Ok(output_args) = build_ffmpeg_output_args(&encode_cfg)
-                                && let Ok(new_writer) = NamedPipeVideoWriter::start(
+                                && let Ok(new_writer) = NamedPipeVideoWriter::start_with_cancel(
                                     &ffmpeg_exe,
                                     fallback_ctx.pipe_w,
                                     fallback_ctx.pipe_h,
                                     fallback_ctx.fps,
                                     fallback_ctx.frame_queue_limit,
                                     output_args,
+                                    cancel_token.clone(),
                                 )
                                 .await
                             {

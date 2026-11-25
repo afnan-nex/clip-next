@@ -552,6 +552,7 @@ async fn run_coordinator_loop(
                     &preview_slot,
                     &snapshot,
                     &ui_ctx_slot,
+                    &cancel_token,
                 )
                 .await;
             }
@@ -565,6 +566,7 @@ async fn run_coordinator_loop(
                     &preview_slot,
                     &snapshot,
                     &ui_ctx_slot,
+                    &cancel_token,
                 )
                 .await;
             }
@@ -694,6 +696,7 @@ async fn start_recording_session(
     preview_slot: &Arc<PreviewSlot>,
     snapshot: &Arc<RwLock<AppSnapshot>>,
     ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
+    cancel_token: &CancellationToken,
 ) {
     if active_recording.is_some() {
         tracing::warn!("StartRecording ignored: recording session already active");
@@ -756,7 +759,7 @@ async fn start_recording_session(
         source_height,
     );
 
-    match RecordingSessionHandle::start(config).await {
+    match RecordingSessionHandle::start_with_cancel(config, cancel_token.clone()).await {
         Ok(session) => {
             let slot = session.frame_slot();
             if let Some(capture) = active_capture.as_ref() {
