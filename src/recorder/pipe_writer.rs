@@ -12,6 +12,8 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::utils::AudioOutputMode;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const PIPE_WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -113,15 +115,80 @@ impl BoundedPipeQueue {
     }
 }
 
-/// Dedicated overlapped Windows named-pipe writer streaming raw BGRA frames to bundled `ffmpeg.exe`.
+/// Identifies an independent audio named pipe stream (`T-05-05`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioPipeKind {
+    System,
+    Mic,
+}
+
+impl AudioPipeKind {
+    /// Internal named-pipe prefix (`ur_audio_sys` or `ur_audio_mic`) — never uses device names (`T-05-06`).
+    pub fn pipe_prefix(&self) -> &'static str {
+        match self {
+            AudioPipeKind::System => "ur_audio_sys",
+            AudioPipeKind::Mic => "ur_audio_mic",
+        }
+    }
+}
+
+/// Configuration for a single `f32le` stereo named-pipe audio input to FFmpeg.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioPipeSpec {
+    pub kind: AudioPipeKind,
+    pub sample_rate: u32,
+    pub queue_limit: usize,
+}
+
+/// Build the ordered list of audio pipe specs matching `mode` (`1:a`, `2:a` in FFmpeg `-i` order).
+pub fn build_audio_pipe_specs(
+    mode: AudioOutputMode,
+    sample_rate: u32,
+    queue_limit: usize,
+) -> Vec<AudioPipeSpec> {
+    let rate = if sample_rate == 44100 { 44100 } else { 48000 };
+    let limit = queue_limit.clamp(2, 16);
+    match mode {
+        AudioOutputMode::Combined | AudioOutputMode::SeparateTracks => vec![
+            AudioPipeSpec {
+                kind: AudioPipeKind::System,
+                sample_rate: rate,
+                queue_limit: limit,
+            },
+            AudioPipeSpec {
+                kind: AudioPipeKind::Mic,
+                sample_rate: rate,
+                queue_limit: limit,
+            },
+        ],
+        AudioOutputMode::SystemOnly => vec![AudioPipeSpec {
+            kind: AudioPipeKind::System,
+            sample_rate: rate,
+            queue_limit: limit,
+        }],
+        AudioOutputMode::MicOnly => vec![AudioPipeSpec {
+            kind: AudioPipeKind::Mic,
+            sample_rate: rate,
+            queue_limit: limit,
+        }],
+        AudioOutputMode::None => Vec::new(),
+    }
+}
+
+/// Dedicated overlapped Windows named-pipe writer streaming raw BGRA video and optional `f32le`
+/// stereo audio pipes to bundled `ffmpeg.exe`.
 pub struct NamedPipeVideoWriter {
     pipe_name: String,
+    audio_pipe_names: Vec<String>,
     queue: BoundedPipeQueue,
+    system_audio_queue: Option<BoundedPipeQueue>,
+    mic_audio_queue: Option<BoundedPipeQueue>,
     progress: Arc<Mutex<PipeProgress>>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
     frames_written: Arc<AtomicU64>,
     bytes_written: Arc<AtomicU64>,
     writer_task: Option<JoinHandle<Result<(), String>>>,
+    audio_writer_tasks: Vec<JoinHandle<Result<(), String>>>,
     stdout_task: Option<JoinHandle<()>>,
     stderr_task: Option<JoinHandle<()>>,
     child: Option<Child>,
@@ -161,6 +228,32 @@ impl NamedPipeVideoWriter {
         output_args: Vec<String>,
         cancel_token: CancellationToken,
     ) -> Result<Self, String> {
+        Self::start_with_audio_cancel(
+            ffmpeg_exe,
+            pipe_w,
+            pipe_h,
+            fps,
+            frame_queue_limit,
+            &[],
+            output_args,
+            cancel_token,
+        )
+        .await
+    }
+
+    /// Creates `\\.\pipe\ur_video_<pid>_<seq>` and any active audio pipes (`ur_audio_{sys,mic}_<pid>_<seq>`)
+    /// before spawning `ffmpeg.exe`, then connects all active pipes concurrently via `tokio::try_join!` (`T-05-05`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_with_audio_cancel(
+        ffmpeg_exe: &Path,
+        pipe_w: u32,
+        pipe_h: u32,
+        fps: u32,
+        frame_queue_limit: usize,
+        audio_specs: &[AudioPipeSpec],
+        output_args: Vec<String>,
+        cancel_token: CancellationToken,
+    ) -> Result<Self, String> {
         if cancel_token.is_cancelled() {
             return Err("Recording startup cancelled".to_owned());
         }
@@ -180,6 +273,28 @@ impl NamedPipeVideoWriter {
             .create(&pipe_name)
             .map_err(|err| format!("Failed to create named pipe {pipe_name}: {err}"))?;
 
+        let mut audio_servers: Vec<(AudioPipeSpec, String, NamedPipeServer)> =
+            Vec::with_capacity(audio_specs.len());
+        for spec in audio_specs {
+            let audio_seq = NEXT_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let audio_pipe_name = format!(
+                r"\\.\pipe\{}_{}_{}",
+                spec.kind.pipe_prefix(),
+                std::process::id(),
+                audio_seq
+            );
+            let audio_server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .access_inbound(false)
+                .access_outbound(true)
+                .out_buffer_size(128 * 1024)
+                .create(&audio_pipe_name)
+                .map_err(|err| {
+                    format!("Failed to create audio named pipe {audio_pipe_name}: {err}")
+                })?;
+            audio_servers.push((*spec, audio_pipe_name, audio_server));
+        }
+
         let mut args: Vec<String> = vec![
             "-hide_banner".to_owned(),
             "-y".to_owned(),
@@ -196,6 +311,24 @@ impl NamedPipeVideoWriter {
             fps.to_string(),
             "-i".to_owned(),
             pipe_name.clone(),
+        ];
+
+        for (spec, audio_pipe_name, _) in &audio_servers {
+            args.extend([
+                "-thread_queue_size".to_owned(),
+                "1024".to_owned(),
+                "-f".to_owned(),
+                "f32le".to_owned(),
+                "-ar".to_owned(),
+                spec.sample_rate.to_string(),
+                "-ac".to_owned(),
+                "2".to_owned(),
+                "-i".to_owned(),
+                audio_pipe_name.clone(),
+            ]);
+        }
+
+        args.extend([
             "-colorspace".to_owned(),
             "bt709".to_owned(),
             "-color_primaries".to_owned(),
@@ -204,7 +337,7 @@ impl NamedPipeVideoWriter {
             "bt709".to_owned(),
             "-color_range".to_owned(),
             "tv".to_owned(),
-        ];
+        ]);
         args.extend(output_args);
 
         let mut child = Command::new(ffmpeg_exe)
@@ -245,13 +378,24 @@ impl NamedPipeVideoWriter {
             })
         });
 
-        // Race pipe connection against early FFmpeg exit, cancellation, and startup timeout so we never deadlock.
+        // Connect all video and audio pipes concurrently so FFmpeg sequential `-i` opens never deadlock.
+        let connect_all = async {
+            match audio_servers.as_slice() {
+                [] => tokio::try_join!(server.connect()).map(|_| ()),
+                [(_, _, a0)] => tokio::try_join!(server.connect(), a0.connect()).map(|_| ()),
+                [(_, _, a0), (_, _, a1)] => {
+                    tokio::try_join!(server.connect(), a0.connect(), a1.connect()).map(|_| ())
+                }
+                _ => unreachable!("at most two audio pipes supported"),
+            }
+        };
+
         let connect_result = tokio::select! {
-            res = tokio::time::timeout(PIPE_CONNECT_TIMEOUT, server.connect()) => {
+            res = tokio::time::timeout(PIPE_CONNECT_TIMEOUT, connect_all) => {
                 match res {
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(err)) => Err(format!("Named pipe connect failed: {err}")),
-                    Err(_) => Err("Timed out waiting 5s for ffmpeg.exe to open video pipe".to_owned()),
+                    Err(_) => Err("Timed out waiting 5s for ffmpeg.exe to open video/audio pipes".to_owned()),
                 }
             }
             status = child.wait() => {
@@ -325,14 +469,37 @@ impl NamedPipeVideoWriter {
             run_pipe_writer_loop(server, writer_queue, writer_frames, writer_bytes).await
         });
 
+        let mut audio_pipe_names = Vec::with_capacity(audio_servers.len());
+        let mut system_audio_queue = None;
+        let mut mic_audio_queue = None;
+        let mut audio_writer_tasks = Vec::with_capacity(audio_servers.len());
+
+        for (spec, audio_pipe_name, audio_server) in audio_servers {
+            let audio_queue = BoundedPipeQueue::new(spec.queue_limit);
+            match spec.kind {
+                AudioPipeKind::System => system_audio_queue = Some(audio_queue.clone()),
+                AudioPipeKind::Mic => mic_audio_queue = Some(audio_queue.clone()),
+            }
+            audio_pipe_names.push(audio_pipe_name);
+            let dummy_frames = Arc::new(AtomicU64::new(0));
+            let audio_bytes = Arc::clone(&bytes_written);
+            audio_writer_tasks.push(tokio::spawn(async move {
+                run_pipe_writer_loop(audio_server, audio_queue, dummy_frames, audio_bytes).await
+            }));
+        }
+
         Ok(Self {
             pipe_name,
+            audio_pipe_names,
             queue,
+            system_audio_queue,
+            mic_audio_queue,
             progress,
             stderr_lines,
             frames_written,
             bytes_written,
             writer_task: Some(writer_task),
+            audio_writer_tasks,
             stdout_task,
             stderr_task,
             child: Some(child),
@@ -344,9 +511,24 @@ impl NamedPipeVideoWriter {
         &self.pipe_name
     }
 
-    /// Cloneable bounded drop-oldest queue handle for the pacer thread.
+    /// Active audio pipe paths (`\\.\pipe\ur_audio_{sys,mic}_<pid>_<seq>`).
+    pub fn audio_pipe_names(&self) -> &[String] {
+        &self.audio_pipe_names
+    }
+
+    /// Cloneable bounded drop-oldest queue handle for the video pacer thread.
     pub fn queue(&self) -> BoundedPipeQueue {
         self.queue.clone()
+    }
+
+    /// Cloneable bounded queue handle for the system loopback audio pipe, if active.
+    pub fn system_audio_queue(&self) -> Option<BoundedPipeQueue> {
+        self.system_audio_queue.clone()
+    }
+
+    /// Cloneable bounded queue handle for the microphone audio pipe, if active.
+    pub fn mic_audio_queue(&self) -> Option<BoundedPipeQueue> {
+        self.mic_audio_queue.clone()
     }
 
     /// Snapshot of latest FFmpeg `-progress` counters.
@@ -381,9 +563,15 @@ impl NamedPipeVideoWriter {
         }
     }
 
-    /// Closes the pipe cleanly (EOF), awaits FFmpeg exit up to 15s grace timeout, and returns report.
+    /// Closes all pipes cleanly (EOF), awaits FFmpeg exit up to 15s grace timeout, and returns report.
     pub async fn stop(&mut self) -> PipeStopReport {
         self.queue.close();
+        if let Some(q) = &self.system_audio_queue {
+            q.close();
+        }
+        if let Some(q) = &self.mic_audio_queue {
+            q.close();
+        }
 
         let mut writer_timed_out = false;
         if let Some(mut handle) = self.writer_task.take() {
@@ -402,6 +590,24 @@ impl NamedPipeVideoWriter {
                         timeout = ?PIPE_WRITER_DRAIN_TIMEOUT,
                         "pipe writer drain timed out; aborting writer task and closing pipe server"
                     );
+                    handle.abort();
+                    let _ = handle.await;
+                }
+            }
+        }
+
+        for mut handle in self.audio_writer_tasks.drain(..) {
+            match tokio::time::timeout(PIPE_WRITER_DRAIN_TIMEOUT, &mut handle).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(err))) => {
+                    tracing::warn!(error = %err, "audio pipe writer loop ended with error");
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "audio pipe writer task panicked");
+                }
+                Err(_) => {
+                    writer_timed_out = true;
+                    tracing::warn!("audio pipe writer drain timed out; aborting task");
                     handle.abort();
                     let _ = handle.await;
                 }
@@ -511,7 +717,16 @@ fn snapshot_stderr(stderr_lines: &Arc<Mutex<VecDeque<String>>>) -> Vec<String> {
 impl Drop for NamedPipeVideoWriter {
     fn drop(&mut self) {
         self.queue.close();
+        if let Some(q) = &self.system_audio_queue {
+            q.close();
+        }
+        if let Some(q) = &self.mic_audio_queue {
+            q.close();
+        }
         if let Some(handle) = self.writer_task.take() {
+            handle.abort();
+        }
+        for handle in self.audio_writer_tasks.drain(..) {
             handle.abort();
         }
         if let Some(handle) = self.stdout_task.take() {
@@ -571,12 +786,16 @@ mod tests {
 
         let mut writer = NamedPipeVideoWriter {
             pipe_name,
+            audio_pipe_names: Vec::new(),
             queue,
+            system_audio_queue: None,
+            mic_audio_queue: None,
             progress: Arc::new(Mutex::new(PipeProgress::default())),
             stderr_lines: Arc::new(Mutex::new(VecDeque::new())),
             frames_written,
             bytes_written,
             writer_task: Some(writer_task),
+            audio_writer_tasks: Vec::new(),
             stdout_task: None,
             stderr_task: None,
             child: None,
@@ -591,5 +810,31 @@ mod tests {
 
         assert!(report.timed_out);
         drop(client);
+    }
+
+    #[tokio::test]
+    async fn concurrent_multi_pipe_creation_and_try_join_connect_succeeds() {
+        let specs = build_audio_pipe_specs(AudioOutputMode::SeparateTracks, 48000, 8);
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].kind, AudioPipeKind::System);
+        assert_eq!(specs[1].kind, AudioPipeKind::Mic);
+
+        let pid = std::process::id();
+        let v_name = format!(r"\\.\pipe\ur_video_test_multi_{}_{}", pid, NEXT_PIPE_SEQ.fetch_add(1, Ordering::Relaxed));
+        let s_name = format!(r"\\.\pipe\{}_test_{}_{}", specs[0].kind.pipe_prefix(), pid, NEXT_PIPE_SEQ.fetch_add(1, Ordering::Relaxed));
+        let m_name = format!(r"\\.\pipe\{}_test_{}_{}", specs[1].kind.pipe_prefix(), pid, NEXT_PIPE_SEQ.fetch_add(1, Ordering::Relaxed));
+
+        let v_srv = ServerOptions::new().first_pipe_instance(true).access_inbound(false).access_outbound(true).create(&v_name).expect("v_srv");
+        let s_srv = ServerOptions::new().first_pipe_instance(true).access_inbound(false).access_outbound(true).create(&s_name).expect("s_srv");
+        let m_srv = ServerOptions::new().first_pipe_instance(true).access_inbound(false).access_outbound(true).create(&m_name).expect("m_srv");
+
+        let v_cli = ClientOptions::new().read(true).write(false).open(&v_name).expect("v_cli");
+        let s_cli = ClientOptions::new().read(true).write(false).open(&s_name).expect("s_cli");
+        let m_cli = ClientOptions::new().read(true).write(false).open(&m_name).expect("m_cli");
+
+        tokio::try_join!(v_srv.connect(), s_srv.connect(), m_srv.connect())
+            .expect("all three pipes must connect concurrently via try_join!");
+
+        drop((v_cli, s_cli, m_cli));
     }
 }

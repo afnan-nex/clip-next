@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::recorder::pacer::{ensure_even_dimension, validate_fps};
 use crate::recorder::state::QualityPreset;
-use crate::utils::{DiscoveryReport, EncoderStatus};
+use crate::utils::{AudioOutputMode, DiscoveryReport, EncoderStatus};
 
 /// Supported output container formats (`REC-03`, D-02).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -82,6 +82,40 @@ impl VideoCodec {
             "h265" | "hevc" | "x265" => VideoCodec::H265,
             "av1" => VideoCodec::Av1,
             _ => VideoCodec::H264,
+        }
+    }
+}
+
+/// Supported audio codecs for live recording (`AUD-06`, `D-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AudioCodec {
+    #[default]
+    Aac,
+    Opus,
+}
+
+impl AudioCodec {
+    /// FFmpeg audio encoder identifier (`aac` or `libopus`).
+    pub fn ffmpeg_encoder_id(&self) -> &'static str {
+        match self {
+            AudioCodec::Aac => "aac",
+            AudioCodec::Opus => "libopus",
+        }
+    }
+
+    /// Resolve an audio codec compatible with `container` (`Mp4` always uses `Aac`).
+    pub fn resolved_for_container(&self, container: ContainerFormat) -> Self {
+        match container {
+            ContainerFormat::Mp4 => AudioCodec::Aac,
+            ContainerFormat::Mkv => *self,
+        }
+    }
+
+    /// Parse audio codec setting string, defaulting to `Aac`.
+    pub fn from_setting(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "opus" | "libopus" => AudioCodec::Opus,
+            _ => AudioCodec::Aac,
         }
     }
 }
@@ -175,7 +209,7 @@ pub fn resolve_encoder_chain(
     chain
 }
 
-/// Configuration for building discrete FFmpeg recording arguments (`T-04-05`).
+/// Configuration for building discrete FFmpeg recording arguments (`T-04-05`, `T-05-06`).
 #[derive(Debug, Clone)]
 pub struct RecordingEncodeConfig<'a> {
     pub encoder_id: &'a str,
@@ -189,11 +223,13 @@ pub struct RecordingEncodeConfig<'a> {
     pub pipe_h: u32,
     pub out_w: u32,
     pub out_h: u32,
+    pub audio_mode: AudioOutputMode,
+    pub audio_codec: AudioCodec,
     pub output_path: &'a Path,
 }
 
 /// Build the output-side FFmpeg argument vector (used by `NamedPipeVideoWriter::start`,
-/// which supplies the raw BGRA pipe input and BT.709 color tags).
+/// which supplies the raw BGRA pipe input, optional audio pipes, and BT.709 color tags).
 pub fn build_ffmpeg_output_args(cfg: &RecordingEncodeConfig<'_>) -> Result<Vec<String>, String> {
     validate_container_codec(cfg.container, cfg.codec)?;
 
@@ -204,6 +240,41 @@ pub fn build_ffmpeg_output_args(cfg: &RecordingEncodeConfig<'_>) -> Result<Vec<S
     let out_h = ensure_even_dimension(cfg.out_h);
 
     let mut args = Vec::new();
+
+    match cfg.audio_mode {
+        AudioOutputMode::Combined => {
+            args.push("-filter_complex".to_owned());
+            args.push(
+                "[1:a][2:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]"
+                    .to_owned(),
+            );
+            args.push("-map".to_owned());
+            args.push("0:v".to_owned());
+            args.push("-map".to_owned());
+            args.push("[aout]".to_owned());
+        }
+        AudioOutputMode::SeparateTracks => {
+            args.extend([
+                "-map".to_owned(),
+                "0:v".to_owned(),
+                "-map".to_owned(),
+                "1:a".to_owned(),
+                "-map".to_owned(),
+                "2:a".to_owned(),
+            ]);
+        }
+        AudioOutputMode::SystemOnly | AudioOutputMode::MicOnly => {
+            args.extend([
+                "-map".to_owned(),
+                "0:v".to_owned(),
+                "-map".to_owned(),
+                "1:a".to_owned(),
+            ]);
+        }
+        AudioOutputMode::None => {
+            args.extend(["-map".to_owned(), "0:v".to_owned()]);
+        }
+    }
 
     if out_w != pipe_w || out_h != pipe_h {
         args.push("-vf".to_owned());
@@ -225,6 +296,16 @@ pub fn build_ffmpeg_output_args(cfg: &RecordingEncodeConfig<'_>) -> Result<Vec<S
     args.push("yuv420p".to_owned());
     args.push("-g".to_owned());
     args.push((fps * 2).to_string());
+
+    if cfg.audio_mode != AudioOutputMode::None {
+        let audio_encoder = cfg.audio_codec.resolved_for_container(cfg.container);
+        args.extend([
+            "-c:a".to_owned(),
+            audio_encoder.ffmpeg_encoder_id().to_owned(),
+            "-b:a".to_owned(),
+            "192k".to_owned(),
+        ]);
+    }
 
     match cfg.container {
         ContainerFormat::Mp4 => {
@@ -533,6 +614,8 @@ mod tests {
             pipe_h: 720,
             out_w: 1280,
             out_h: 720,
+            audio_mode: AudioOutputMode::None,
+            audio_codec: AudioCodec::Aac,
             output_path: &out,
         };
         assert!(build_ffmpeg_recording_args(r"\\.\pipe\ur_test", &invalid).is_err());
@@ -551,6 +634,8 @@ mod tests {
                 pipe_h: 720,
                 out_w: 1280,
                 out_h: 720,
+                audio_mode: AudioOutputMode::None,
+                audio_codec: AudioCodec::Aac,
                 output_path: &mkv_out,
             };
             let args = build_ffmpeg_recording_args(r"\\.\pipe\ur_test", &valid_av1_amf)
@@ -583,6 +668,8 @@ mod tests {
                 pipe_h: 1080,
                 out_w: 1280,
                 out_h: 720,
+                audio_mode: AudioOutputMode::None,
+                audio_codec: AudioCodec::Aac,
                 output_path: &out_mp4,
             };
             let args = build_ffmpeg_recording_args(r"\\.\pipe\ur_test", &cfg)
@@ -604,5 +691,86 @@ mod tests {
                 assert!(args.windows(2).any(|w| w == ["-crf", "51"]));
             }
         }
+    }
+
+    #[test]
+    fn all_five_audio_output_modes_emit_expected_mappings_and_filters() {
+        let out_mkv = PathBuf::from("out.part.mkv");
+        let make_cfg = |audio_mode: AudioOutputMode, audio_codec: AudioCodec| RecordingEncodeConfig {
+            encoder_id: "libx264",
+            container: ContainerFormat::Mkv,
+            codec: VideoCodec::H264,
+            quality_preset: QualityPreset::Balanced,
+            custom_crf: 23,
+            custom_bitrate_kbps: None,
+            fps: 30,
+            pipe_w: 1280,
+            pipe_h: 720,
+            out_w: 1280,
+            out_h: 720,
+            audio_mode,
+            audio_codec,
+            output_path: &out_mkv,
+        };
+
+        let combined = build_ffmpeg_output_args(&make_cfg(AudioOutputMode::Combined, AudioCodec::Aac))
+            .expect("Combined args");
+        assert!(combined.windows(2).any(|w| {
+            w == [
+                "-filter_complex",
+                "[1:a][2:a]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]",
+            ]
+        }));
+        assert!(combined.windows(2).any(|w| w == ["-map", "0:v"]));
+        assert!(combined.windows(2).any(|w| w == ["-map", "[aout]"]));
+        assert!(combined.windows(2).any(|w| w == ["-c:a", "aac"]));
+
+        let separate =
+            build_ffmpeg_output_args(&make_cfg(AudioOutputMode::SeparateTracks, AudioCodec::Opus))
+                .expect("SeparateTracks args");
+        assert!(!separate.contains(&"-filter_complex".to_owned()));
+        assert!(separate.windows(2).any(|w| w == ["-map", "0:v"]));
+        assert!(separate.windows(2).any(|w| w == ["-map", "1:a"]));
+        assert!(separate.windows(2).any(|w| w == ["-map", "2:a"]));
+        assert!(separate.windows(2).any(|w| w == ["-c:a", "libopus"]));
+
+        for mode in [AudioOutputMode::SystemOnly, AudioOutputMode::MicOnly] {
+            let single = build_ffmpeg_output_args(&make_cfg(mode, AudioCodec::Aac))
+                .expect("single stream args");
+            assert!(!single.contains(&"-filter_complex".to_owned()));
+            assert!(single.windows(2).any(|w| w == ["-map", "0:v"]));
+            assert!(single.windows(2).any(|w| w == ["-map", "1:a"]));
+            assert!(!single.windows(2).any(|w| w == ["-map", "2:a"]));
+        }
+
+        let none = build_ffmpeg_output_args(&make_cfg(AudioOutputMode::None, AudioCodec::Opus))
+            .expect("None args");
+        assert!(none.windows(2).any(|w| w == ["-map", "0:v"]));
+        assert!(!none.contains(&"-c:a".to_owned()));
+        assert!(!none.contains(&"-filter_complex".to_owned()));
+    }
+
+    #[test]
+    fn mp4_forces_aac_while_mkv_allows_aac_or_libopus() {
+        let out_mp4 = PathBuf::from("out.part.mp4");
+        let mp4_cfg = RecordingEncodeConfig {
+            encoder_id: "libx264",
+            container: ContainerFormat::Mp4,
+            codec: VideoCodec::H264,
+            quality_preset: QualityPreset::Balanced,
+            custom_crf: 23,
+            custom_bitrate_kbps: None,
+            fps: 30,
+            pipe_w: 1280,
+            pipe_h: 720,
+            out_w: 1280,
+            out_h: 720,
+            audio_mode: AudioOutputMode::Combined,
+            audio_codec: AudioCodec::Opus,
+            output_path: &out_mp4,
+        };
+        let mp4_args = build_ffmpeg_output_args(&mp4_cfg).expect("MP4 forces AAC");
+        assert!(mp4_args.windows(2).any(|w| w == ["-c:a", "aac"]));
+        assert!(!mp4_args.contains(&"libopus".to_owned()));
     }
 }

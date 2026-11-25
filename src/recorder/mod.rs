@@ -23,7 +23,7 @@ pub use pacer::{
 };
 pub use pipe_writer::{BoundedPipeQueue, NamedPipeVideoWriter, PipeProgress, PipeStopReport};
 pub use presets::{
-    ContainerFormat, RecordingEncodeConfig, VideoCodec, build_ffmpeg_output_args,
+    AudioCodec, ContainerFormat, RecordingEncodeConfig, VideoCodec, build_ffmpeg_output_args,
     build_ffmpeg_recording_args, is_hardware_encoder, resolve_encoder_chain,
     validate_container_codec,
 };
@@ -175,6 +175,8 @@ impl RecordingSessionHandle {
                 pipe_h,
                 out_w,
                 out_h,
+                audio_mode: crate::utils::AudioOutputMode::None,
+                audio_codec: AudioCodec::Aac,
                 output_path: &paths.part_path,
             };
             let output_args = build_ffmpeg_output_args(&encode_cfg)?;
@@ -533,6 +535,8 @@ async fn run_session_loop(
                                 pipe_h: fallback_ctx.pipe_h,
                                 out_w: fallback_ctx.out_w,
                                 out_h: fallback_ctx.out_h,
+                                audio_mode: crate::utils::AudioOutputMode::None,
+                                audio_codec: AudioCodec::Aac,
                                 output_path: &paths.part_path,
                             };
                             if let Ok(output_args) = build_ffmpeg_output_args(&encode_cfg)
