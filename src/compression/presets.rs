@@ -173,6 +173,13 @@ fn push_container_tail(
     args.push(output_path.as_os_str().to_os_string());
 }
 
+fn push_even_scale_filter_if_odd(args: &mut Vec<OsString>, probe: &MediaProbeSummary) {
+    if probe.width % 2 != 0 || probe.height % 2 != 0 {
+        args.push(OsString::from("-vf"));
+        args.push(OsString::from("scale=trunc(iw/2)*2:trunc(ih/2)*2"));
+    }
+}
+
 /// Build discrete FFmpeg 9.0.2 arguments for all 4 compression modes across MP4, MKV, and WebM
 /// (`CMP-03`, D-03).
 ///
@@ -192,6 +199,7 @@ pub fn build_compression_passes(
         let mut args = Vec::new();
         push_common_prefix(&mut args, &request.input_path);
         push_target_quality_video_args(&mut args, encoder_id, crf);
+        push_even_scale_filter_if_odd(&mut args, probe);
         push_audio_args(&mut args, probe, request.audio_codec, request.audio_bitrate_kbps);
         push_container_tail(&mut args, request.container, request.video_codec, part_output_path);
         return Ok(CompressionPasses::SinglePass { args });
@@ -203,6 +211,7 @@ pub fn build_compression_passes(
         let mut args = Vec::new();
         push_common_prefix(&mut args, &request.input_path);
         push_hardware_multipass_video_args(&mut args, encoder_id, v_kbps);
+        push_even_scale_filter_if_odd(&mut args, probe);
         push_audio_args(&mut args, probe, request.audio_codec, request.audio_bitrate_kbps);
         push_container_tail(&mut args, request.container, request.video_codec, part_output_path);
         return Ok(CompressionPasses::SinglePass { args });
@@ -212,6 +221,7 @@ pub fn build_compression_passes(
     let mut pass1_args = Vec::new();
     push_common_prefix(&mut pass1_args, &request.input_path);
     push_software_video_args(&mut pass1_args, encoder_id, v_kbps, false);
+    push_even_scale_filter_if_odd(&mut pass1_args, probe);
     pass1_args.push(OsString::from("-pass"));
     pass1_args.push(OsString::from("1"));
     pass1_args.push(OsString::from("-passlogfile"));
@@ -224,6 +234,7 @@ pub fn build_compression_passes(
     let mut pass2_args = Vec::new();
     push_common_prefix(&mut pass2_args, &request.input_path);
     push_software_video_args(&mut pass2_args, encoder_id, v_kbps, true);
+    push_even_scale_filter_if_odd(&mut pass2_args, probe);
     pass2_args.push(OsString::from("-pass"));
     pass2_args.push(OsString::from("2"));
     pass2_args.push(OsString::from("-passlogfile"));
@@ -677,5 +688,66 @@ mod tests {
             panic!("expected SinglePass for HW TargetQuality");
         };
         assert!(args_to_strings(&hw_args).windows(2).any(|w| w == ["-cq", "23"]));
+    }
+
+    #[test]
+    fn odd_dimensions_emit_even_scaling_filter() {
+        let mut odd_probe = sample_probe(true);
+        odd_probe.width = 1281;
+        odd_probe.height = 720;
+
+        let req = CompressionRequest {
+            input_path: odd_probe.path.clone(),
+            output_dir: PathBuf::from(r"C:\Videos"),
+            mode: CompressionMode::TargetSize {
+                target_bytes: 25 * 1024 * 1024,
+            },
+            container: TargetContainer::Mp4,
+            video_codec: TargetVideoCodec::H264,
+            audio_codec: TargetAudioCodec::Aac,
+            audio_bitrate_kbps: 128,
+        };
+        let plan = sample_plan(req.mode, 1500);
+
+        let passes = build_compression_passes(
+            &req,
+            &odd_probe,
+            &plan,
+            Path::new("passlog"),
+            Path::new("out.part.mp4"),
+            "libx264",
+        )
+        .unwrap();
+        let CompressionPasses::TwoPass {
+            pass1_args,
+            pass2_args,
+        } = passes
+        else {
+            panic!("expected TwoPass");
+        };
+        let expected = ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"];
+        assert!(args_to_strings(&pass1_args).windows(2).any(|w| w == expected));
+        assert!(args_to_strings(&pass2_args).windows(2).any(|w| w == expected));
+
+        // Even dimensions should not emit the scale filter
+        let even_probe = sample_probe(true);
+        let even_passes = build_compression_passes(
+            &req,
+            &even_probe,
+            &plan,
+            Path::new("passlog"),
+            Path::new("out.part.mp4"),
+            "libx264",
+        )
+        .unwrap();
+        let CompressionPasses::TwoPass {
+            pass1_args: even_p1,
+            pass2_args: even_p2,
+        } = even_passes
+        else {
+            panic!("expected TwoPass");
+        };
+        assert!(!args_to_strings(&even_p1).iter().any(|a| a == "-vf"));
+        assert!(!args_to_strings(&even_p2).iter().any(|a| a == "-vf"));
     }
 }
