@@ -36,12 +36,25 @@ Decimal phases appear between their surrounding integers in numeric order.
 **Plans:** 7 plans
 
 Plans:
+**Wave 1**
 - [ ] 01-01-PLAN.md — Bootstrap Rust 1.95+ MSVC toolchain, stage GPL FFmpeg 9.0.2, and create Cargo.toml + .gitignore
+
+**Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 01-02-PLAN.md — Implement utils core (errors, DTOs, COM STA/MTA guards, QPC clock, daily non-blocking logging) and compiling crate roots
+
+**Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 01-03-PLAN.md — Build Walking Skeleton tracer slice (AppPaths contract, 1-frame FFmpeg tracer probe, eframe wgpu shell, main)
+
+**Wave 4** *(blocked on Wave 3 completion)*
 - [ ] 01-04-PLAN.md — Implement portable-first storage paths, atomic 5-section settings.json persistence, and GetDiskFreeSpaceExW disk guards
+
+**Wave 5** *(blocked on Wave 4 completion)*
 - [ ] 01-05-PLAN.md — Implement concurrent bundled FFmpeg/FFprobe version & 1-frame runtime capability probing + integration tests
+
+**Wave 6** *(blocked on Wave 5 completion)*
 - [ ] 01-06-PLAN.md — Wire UniversalRecorderApp coordinator bridge, Dashboard, and Settings views into eframe desktop shell
+
+**Wave 7** *(blocked on Wave 6 completion)*
 - [ ] 01-07-PLAN.md — Implement remaining 5 modular desktop views and pass full Phase 1 Clippy, Test, and No-PATH Release Gate
 **UI hint**: yes
 
