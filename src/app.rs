@@ -1,14 +1,18 @@
 use std::sync::{Arc, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio_util::sync::CancellationToken;
 
+use crate::capture::enumeration::EnumerationResult;
 use crate::encoder::discovery;
 use crate::storage::{self, AppPaths, AppSettings, DEFAULT_MIN_FREE_BYTES};
-use crate::ui::{self, UiAction};
-use crate::utils::{AppSnapshot, ComMtaGuard, EncoderStatus, NavView, UiCommand};
+use crate::ui::{self, SourcesUiState, UiAction};
+use crate::utils::{
+    AppSnapshot, ComMtaGuard, EncoderStatus, NavView, SelectedSource, UiCommand,
+};
 
 /// Internal coordinator commands sent from the STA UI thread to the MTA Tokio worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +27,8 @@ pub struct UniversalRecorderApp {
     snapshot: Arc<RwLock<AppSnapshot>>,
     current_view: NavView,
     settings: AppSettings,
+    sources_ui: SourcesUiState,
+    last_source_refresh: Instant,
     pending_save: Option<Box<AppSettings>>,
     cancel_token: CancellationToken,
     worker_handle: Option<JoinHandle<()>>,
@@ -117,6 +123,8 @@ impl UniversalRecorderApp {
             snapshot,
             current_view: NavView::Dashboard,
             settings,
+            sources_ui: SourcesUiState::default(),
+            last_source_refresh: Instant::now(),
             pending_save: None,
             cancel_token,
             worker_handle: Some(worker_handle),
@@ -131,6 +139,10 @@ impl UniversalRecorderApp {
                 Some(CoordinatorCommand::Ui(UiCommand::ValidateOutputDir(dir)))
             }
             UiAction::SaveSettings(settings) => Some(CoordinatorCommand::SaveSettings(settings)),
+            UiAction::RefreshSources => Some(CoordinatorCommand::Ui(UiCommand::RefreshSources)),
+            UiAction::SelectSource(source) => {
+                Some(CoordinatorCommand::Ui(UiCommand::SelectSource(source)))
+            }
             UiAction::SelectView(_) => None,
         }
     }
@@ -160,6 +172,29 @@ impl UniversalRecorderApp {
                         && self.cmd_tx.try_send(cmd).is_err()
                     {
                         tracing::warn!("Coordinator command channel full or disconnected; dropping ValidateOutputDir");
+                    }
+                }
+                UiAction::RefreshSources => {
+                    if let Some(cmd) = Self::translate_action(UiAction::RefreshSources) {
+                        if self.cmd_tx.try_send(cmd).is_ok() {
+                            if let Ok(mut guard) = self.snapshot.write() {
+                                guard.enumeration_in_flight = true;
+                            }
+                            self.last_source_refresh = Instant::now();
+                        } else {
+                            tracing::warn!(
+                                "Coordinator command channel full or disconnected; dropping RefreshSources"
+                            );
+                        }
+                    }
+                }
+                UiAction::SelectSource(source) => {
+                    if let Some(cmd) = Self::translate_action(UiAction::SelectSource(source))
+                        && self.cmd_tx.try_send(cmd).is_err()
+                    {
+                        tracing::warn!(
+                            "Coordinator command channel full or disconnected; dropping SelectSource"
+                        );
                     }
                 }
                 UiAction::SaveSettings(settings) => {
@@ -219,7 +254,18 @@ impl eframe::App for UniversalRecorderApp {
             self.current_view,
             &snapshot,
             &mut self.settings,
+            &mut self.sources_ui,
         ));
+
+        if self.current_view == NavView::CaptureSources && self.sources_ui.auto_refresh_enabled {
+            if !snapshot.enumeration_in_flight
+                && self.last_source_refresh.elapsed() >= Duration::from_millis(2500)
+            {
+                actions.push(UiAction::RefreshSources);
+                self.last_source_refresh = Instant::now();
+            }
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
 
         if !actions.is_empty() {
             self.handle_actions(actions, &ctx);
@@ -254,12 +300,17 @@ async fn run_coordinator_loop(
         &ui_ctx_slot,
     );
 
-    // 2. Startup FFmpeg/FFprobe discovery & 1-frame 256x256 encoder probing
+    // 2. Startup window & display enumeration on MTA worker
+    if !cancel_token.is_cancelled() {
+        run_source_enumeration(&snapshot, &ui_ctx_slot, &cancel_token).await;
+    }
+
+    // 3. Startup FFmpeg/FFprobe discovery & 1-frame 256x256 encoder probing
     if !cancel_token.is_cancelled() {
         run_discovery_probe(&paths, &snapshot, &ui_ctx_slot, &cancel_token).await;
     }
 
-    // 3. Command loop on MTA worker
+    // 4. Command loop on MTA worker
     loop {
         let cmd = tokio::select! {
             biased;
@@ -284,9 +335,17 @@ async fn run_coordinator_loop(
             CoordinatorCommand::Ui(UiCommand::SelectView(_)) => {
                 // Navigation state is owned solely by the UI thread.
             }
-            CoordinatorCommand::Ui(UiCommand::RefreshSources)
-            | CoordinatorCommand::Ui(UiCommand::SelectSource(_)) => {
-                // Wired in Phase 2 Plan 03.
+            CoordinatorCommand::Ui(UiCommand::RefreshSources) => {
+                if !cancel_token.is_cancelled() {
+                    run_source_enumeration(&snapshot, &ui_ctx_slot, &cancel_token).await;
+                }
+            }
+            CoordinatorCommand::Ui(UiCommand::SelectSource(source)) => {
+                if let Ok(mut guard) = snapshot.write() {
+                    guard.selected_source = Some(source);
+                    guard.selected_window_missing = false;
+                }
+                notify_ui(&ui_ctx_slot);
             }
             CoordinatorCommand::Ui(UiCommand::ValidateOutputDir(dir)) => {
                 run_disk_validation(&dir, &snapshot, &ui_ctx_slot);
@@ -418,6 +477,91 @@ async fn run_discovery_probe(
     notify_ui(ui_ctx_slot);
 }
 
+async fn run_source_enumeration(
+    snapshot: &Arc<RwLock<AppSnapshot>>,
+    ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
+    cancel_token: &CancellationToken,
+) {
+    if cancel_token.is_cancelled() {
+        return;
+    }
+
+    if let Ok(mut guard) = snapshot.write() {
+        guard.enumeration_in_flight = true;
+    }
+    notify_ui(ui_ctx_slot);
+
+    let join_result = tokio::task::spawn_blocking(crate::capture::enumeration::enumerate_all).await;
+
+    if cancel_token.is_cancelled() {
+        if let Ok(mut guard) = snapshot.write() {
+            guard.enumeration_in_flight = false;
+        }
+        return;
+    }
+
+    match join_result {
+        Ok(result) => {
+            let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
+            let win_count = result.windows.len();
+            let disp_count = result.displays.len();
+            if let Ok(mut guard) = snapshot.write() {
+                apply_enumeration_result(&mut guard, result, timestamp);
+            }
+            tracing::debug!(
+                windows = win_count,
+                displays = disp_count,
+                "Enumerated capture sources on MTA worker"
+            );
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "Source enumeration blocking task failed");
+            if let Ok(mut guard) = snapshot.write() {
+                guard.enumeration_in_flight = false;
+            }
+        }
+    }
+
+    notify_ui(ui_ctx_slot);
+}
+
+/// Apply an `EnumerationResult` to `AppSnapshot` while preserving `SelectedSource` stability (D-02).
+pub(crate) fn apply_enumeration_result(
+    snapshot: &mut AppSnapshot,
+    result: EnumerationResult,
+    enumerated_at: String,
+) {
+    snapshot.displays = result.displays;
+    snapshot.windows = result.windows;
+    snapshot.enumeration_in_flight = false;
+    snapshot.last_enumerated_at = Some(enumerated_at);
+
+    match &mut snapshot.selected_source {
+        Some(SelectedSource::Window(selected_win)) => {
+            if let Some(updated) = snapshot.windows.iter().find(|w| w.id == selected_win.id) {
+                *selected_win = updated.clone();
+                snapshot.selected_window_missing = false;
+            } else {
+                // Preserve selected WindowId and flag Closed / Missing rather than silently switching (D-02).
+                snapshot.selected_window_missing = true;
+            }
+        }
+        Some(SelectedSource::Display(selected_disp)) => {
+            if let Some(updated) = snapshot
+                .displays
+                .iter()
+                .find(|d| d.target == selected_disp.target)
+            {
+                *selected_disp = updated.clone();
+            }
+            snapshot.selected_window_missing = false;
+        }
+        None => {
+            snapshot.selected_window_missing = false;
+        }
+    }
+}
+
 fn notify_ui(ui_ctx_slot: &Arc<OnceLock<egui::Context>>) {
     if let Some(ctx) = ui_ctx_slot.get() {
         ctx.request_repaint();
@@ -427,9 +571,58 @@ fn notify_ui(ui_ctx_slot: &Arc<OnceLock<egui::Context>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::{
+        DisplaySourceInfo, DisplayTarget, SourceRect, WindowCompatibility, WindowId,
+        WindowSourceInfo,
+    };
     use std::fs;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    fn sample_window(id: isize, title: &str, is_minimized: bool) -> WindowSourceInfo {
+        WindowSourceInfo {
+            id: WindowId(id),
+            title: title.to_string(),
+            process_name: "notepad.exe".to_string(),
+            exe_path: Some(r"C:\Windows\System32\notepad.exe".to_string()),
+            pid: 4242,
+            bounds: SourceRect {
+                left: 100,
+                top: 100,
+                width: 800,
+                height: 600,
+            },
+            is_minimized,
+            is_visible: true,
+            is_tool_or_hidden: false,
+            is_elevated: false,
+            compatibility: if is_minimized {
+                WindowCompatibility::MinimizedExperimental
+            } else {
+                WindowCompatibility::Ready
+            },
+            icon: None,
+            icon_key: 12345,
+            z_order: 0,
+        }
+    }
+
+    fn sample_display() -> DisplaySourceInfo {
+        DisplaySourceInfo {
+            target: DisplayTarget::EntireDesktop,
+            name: "Entire Desktop".to_string(),
+            device_name: "VIRTUAL_DESKTOP".to_string(),
+            bounds: SourceRect {
+                left: 0,
+                top: 0,
+                width: 1920,
+                height: 1080,
+            },
+            dpi: 96,
+            scale_percent: 100,
+            is_primary: true,
+        }
+    }
 
     #[test]
     fn snapshot_clones_and_preserves_resolved_paths() {
@@ -459,6 +652,7 @@ mod tests {
         let dir = PathBuf::from(r"C:\Recordings");
         let mut settings = AppSettings::default();
         settings.general.theme = crate::utils::ThemeMode::Light;
+        let selected = SelectedSource::Display(sample_display());
 
         assert!(UniversalRecorderApp::translate_action(UiAction::SelectView(NavView::Settings)).is_none());
 
@@ -466,6 +660,8 @@ mod tests {
             UiAction::ReprobeFfmpeg,
             UiAction::ValidateOutputDir(dir.clone()),
             UiAction::SaveSettings(Box::new(settings.clone())),
+            UiAction::RefreshSources,
+            UiAction::SelectSource(selected.clone()),
         ];
 
         for action in actions {
@@ -485,6 +681,62 @@ mod tests {
         assert_eq!(
             rx.try_recv().expect("recv 3"),
             CoordinatorCommand::SaveSettings(Box::new(settings))
+        );
+        assert_eq!(
+            rx.try_recv().expect("recv 4"),
+            CoordinatorCommand::Ui(UiCommand::RefreshSources)
+        );
+        assert_eq!(
+            rx.try_recv().expect("recv 5"),
+            CoordinatorCommand::Ui(UiCommand::SelectSource(selected))
+        );
+    }
+
+    #[test]
+    fn apply_enumeration_result_preserves_missing_window_and_recovers_on_reappear() {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let bin_dir = temp_dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("create bin");
+        fs::write(bin_dir.join("ffmpeg.exe"), b"stub").expect("write ffmpeg");
+        fs::write(bin_dir.join("ffprobe.exe"), b"stub").expect("write ffprobe");
+
+        let paths = AppPaths::resolve_with_exe_dir(temp_dir.path()).expect("resolve paths");
+        let mut snap = UniversalRecorderApp::initial_snapshot(&paths);
+        let win = sample_window(101, "Notes.txt - Notepad", false);
+        snap.selected_source = Some(SelectedSource::Window(win.clone()));
+        snap.enumeration_in_flight = true;
+
+        // Window vanishes on refresh -> selected_source preserved, selected_window_missing = true
+        apply_enumeration_result(
+            &mut snap,
+            EnumerationResult {
+                displays: vec![sample_display()],
+                windows: vec![sample_window(202, "Other Window", false)],
+            },
+            "12:00:01".to_string(),
+        );
+        assert!(!snap.enumeration_in_flight);
+        assert!(snap.selected_window_missing);
+        assert_eq!(snap.last_enumerated_at.as_deref(), Some("12:00:01"));
+        assert_eq!(
+            snap.selected_source,
+            Some(SelectedSource::Window(win.clone()))
+        );
+
+        // Window reappears with updated title & minimized state -> metadata updated, missing cleared
+        let updated_win = sample_window(101, "Notes.txt* - Notepad", true);
+        apply_enumeration_result(
+            &mut snap,
+            EnumerationResult {
+                displays: vec![sample_display()],
+                windows: vec![updated_win.clone()],
+            },
+            "12:00:04".to_string(),
+        );
+        assert!(!snap.selected_window_missing);
+        assert_eq!(
+            snap.selected_source,
+            Some(SelectedSource::Window(updated_win))
         );
     }
 }

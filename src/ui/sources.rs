@@ -1,11 +1,15 @@
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 
-use crate::ui::UiAction;
+use crate::ui::{SourcesUiState, UiAction};
 use crate::utils::AppSnapshot;
 
 /// Render the Capture Sources view layout (`D-04`) with Phase 2 enumeration readiness.
-pub fn render(ui: &mut egui::Ui, _snapshot: &AppSnapshot) -> Vec<UiAction> {
+pub fn render(
+    ui: &mut egui::Ui,
+    _snapshot: &AppSnapshot,
+    _sources_ui: &mut SourcesUiState,
+) -> Vec<UiAction> {
     let actions = Vec::new();
 
     egui::ScrollArea::vertical().show(ui, |ui| {

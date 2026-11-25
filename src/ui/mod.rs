@@ -6,12 +6,15 @@ pub mod recording;
 pub mod settings;
 pub mod sources;
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use eframe::egui;
 
 use crate::storage::AppSettings;
-use crate::utils::{AppSnapshot, EncoderStatus, NavView, ThemeMode};
+use crate::utils::{AppSnapshot, EncoderStatus, NavView, SelectedSource, ThemeMode, WindowSourceInfo};
+
+const MAX_ICON_CACHE_ENTRIES: usize = 256;
 
 /// Presentation-layer intents emitted by `src/ui/*` views and translated by `src/app.rs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +23,67 @@ pub enum UiAction {
     ValidateOutputDir(PathBuf),
     SaveSettings(Box<AppSettings>),
     SelectView(NavView),
+    RefreshSources,
+    SelectSource(SelectedSource),
+}
+
+/// UI-thread state for Capture Sources filtering, auto-refresh, and bounded icon texture caching.
+pub struct SourcesUiState {
+    pub filter_text: String,
+    pub show_tool_hidden: bool,
+    pub auto_refresh_enabled: bool,
+    pub icon_textures: HashMap<u64, egui::TextureHandle>,
+}
+
+impl Default for SourcesUiState {
+    fn default() -> Self {
+        Self {
+            filter_text: String::new(),
+            show_tool_hidden: false,
+            auto_refresh_enabled: true,
+            icon_textures: HashMap::new(),
+        }
+    }
+}
+
+impl SourcesUiState {
+    /// Evict icon textures absent from the current snapshot and upload new icons up to the 256-entry cap.
+    pub fn sync_icon_textures(&mut self, ctx: &egui::Context, windows: &[WindowSourceInfo]) {
+        self.prune_and_upload_icons(ctx, windows);
+    }
+
+    /// Prune stale icon keys and upload missing `IconBitmap`s into bounded `egui::TextureHandle`s.
+    pub fn prune_and_upload_icons(&mut self, ctx: &egui::Context, windows: &[WindowSourceInfo]) {
+        let active_keys: HashSet<u64> = windows.iter().map(|w| w.icon_key).collect();
+        self.icon_textures.retain(|k, _| active_keys.contains(k));
+
+        for win in windows {
+            if self.icon_textures.contains_key(&win.icon_key) {
+                continue;
+            }
+            if self.icon_textures.len() >= MAX_ICON_CACHE_ENTRIES {
+                break;
+            }
+            if let Some(icon) = &win.icon {
+                let expected_len = (icon.width as usize)
+                    .saturating_mul(icon.height as usize)
+                    .saturating_mul(4);
+                if icon.width == 0 || icon.height == 0 || icon.rgba.len() != expected_len {
+                    continue;
+                }
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                );
+                let handle = ctx.load_texture(
+                    format!("win_icon_{}", win.icon_key),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.icon_textures.insert(win.icon_key, handle);
+            }
+        }
+    }
 }
 
 /// Apply the configured `ThemeMode` to the `egui::Context`.
@@ -125,6 +189,7 @@ pub fn render_active_view(
     current_view: NavView,
     snapshot: &AppSnapshot,
     settings: &mut AppSettings,
+    sources_ui: &mut SourcesUiState,
 ) -> Vec<UiAction> {
     let mut actions = Vec::new();
 
@@ -136,7 +201,7 @@ pub fn render_active_view(
             actions.extend(settings::render(ui, ctx, snapshot, settings));
         }
         NavView::CaptureSources => {
-            actions.extend(sources::render(ui, snapshot));
+            actions.extend(sources::render(ui, snapshot, sources_ui));
         }
         NavView::AudioSettings => {
             actions.extend(audio::render(ui, snapshot, settings));
