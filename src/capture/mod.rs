@@ -2,3 +2,6 @@ pub mod backend;
 pub mod enumeration;
 pub mod preview;
 pub mod window_capture;
+
+pub use preview::{PreviewSlot, downscale_bgra_to_rgba};
+pub use crate::utils::{ActiveBackend, CaptureMetrics, CaptureStatus, PreviewFrame};

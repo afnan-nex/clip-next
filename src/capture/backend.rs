@@ -120,7 +120,7 @@ mod tests {
     #[test]
     fn copy_staging_handles_padded_row_pitch() {
         // 2x2 BGRA image with RowPitch = 16 (8 bytes pixel data + 8 bytes padding per row)
-        let mut mapped = vec![0u8; 32];
+        let mut mapped = [0u8; 32];
         // Row 0: 2 pixels
         mapped[0..8].copy_from_slice(&[1, 2, 3, 255, 4, 5, 6, 255]);
         // Row 1 at offset 16: 2 pixels
