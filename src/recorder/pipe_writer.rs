@@ -13,6 +13,7 @@ use tokio::task::JoinHandle;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const PIPE_WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const FFMPEG_STOP_GRACE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_STDERR_LINES: usize = 64;
 
@@ -342,13 +343,30 @@ impl NamedPipeVideoWriter {
     pub async fn stop(&mut self) -> PipeStopReport {
         self.queue.close();
 
-        if let Some(handle) = self.writer_task.take()
-            && let Ok(Err(err)) = handle.await
-        {
-            tracing::warn!(pipe = %self.pipe_name, error = %err, "pipe writer loop ended with error");
+        let mut writer_timed_out = false;
+        if let Some(mut handle) = self.writer_task.take() {
+            match tokio::time::timeout(PIPE_WRITER_DRAIN_TIMEOUT, &mut handle).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(err))) => {
+                    tracing::warn!(pipe = %self.pipe_name, error = %err, "pipe writer loop ended with error");
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(pipe = %self.pipe_name, error = %err, "pipe writer task panicked");
+                }
+                Err(_) => {
+                    writer_timed_out = true;
+                    tracing::warn!(
+                        pipe = %self.pipe_name,
+                        timeout = ?PIPE_WRITER_DRAIN_TIMEOUT,
+                        "pipe writer drain timed out; aborting writer task and closing pipe server"
+                    );
+                    handle.abort();
+                    let _ = handle.await;
+                }
+            }
         }
 
-        let mut timed_out = false;
+        let mut timed_out = writer_timed_out;
         let mut exit_code = None;
         let mut success = false;
 
@@ -446,4 +464,90 @@ fn snapshot_stderr(stderr_lines: &Arc<Mutex<VecDeque<String>>>) -> Vec<String> {
         .lock()
         .map(|g| g.iter().cloned().collect())
         .unwrap_or_default()
+}
+
+impl Drop for NamedPipeVideoWriter {
+    fn drop(&mut self) {
+        self.queue.close();
+        if let Some(handle) = self.writer_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.stdout_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.stderr_task.take() {
+            handle.abort();
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    #[tokio::test]
+    async fn stop_completes_within_timeout_when_pipe_reader_stalls() {
+        let seq = NEXT_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pipe_name = format!(r"\\.\pipe\ur_video_test_stall_{}_{}", std::process::id(), seq);
+
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .access_inbound(false)
+            .access_outbound(true)
+            .out_buffer_size(65_536)
+            .create(&pipe_name)
+            .expect("create named pipe server");
+
+        let client = ClientOptions::new()
+            .read(true)
+            .write(false)
+            .open(&pipe_name)
+            .expect("connect named pipe client");
+        server.connect().await.expect("server connect");
+
+        let queue = BoundedPipeQueue::new(4);
+        let frames_written = Arc::new(AtomicU64::new(0));
+        let bytes_written = Arc::new(AtomicU64::new(0));
+
+        // Push large frames so write_all blocks once the 64 KiB kernel pipe buffer fills.
+        queue.push_drop_oldest(vec![0xAA; 256 * 1024]);
+        queue.push_drop_oldest(vec![0xBB; 256 * 1024]);
+
+        let writer_task = tokio::spawn(run_pipe_writer_loop(
+            server,
+            queue.clone(),
+            Arc::clone(&frames_written),
+            Arc::clone(&bytes_written),
+        ));
+
+        // Give writer_task a moment to enter blocked write_all.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut writer = NamedPipeVideoWriter {
+            pipe_name,
+            queue,
+            progress: Arc::new(Mutex::new(PipeProgress::default())),
+            stderr_lines: Arc::new(Mutex::new(VecDeque::new())),
+            frames_written,
+            bytes_written,
+            writer_task: Some(writer_task),
+            stdout_task: None,
+            stderr_task: None,
+            child: None,
+        };
+
+        let report = tokio::time::timeout(
+            PIPE_WRITER_DRAIN_TIMEOUT + Duration::from_secs(2),
+            writer.stop(),
+        )
+        .await
+        .expect("stop() must not deadlock when pipe reader stops draining");
+
+        assert!(report.timed_out);
+        drop(client);
+    }
 }
