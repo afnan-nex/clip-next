@@ -66,7 +66,8 @@ impl AudioCaptureManager {
         sanitized.clamp_validated();
         self.sample_rate = sanitized.sample_rate;
 
-        if self.system_worker.device_id() != sanitized.system_audio_device
+        if self.system_worker.is_finished()
+            || self.system_worker.device_id() != sanitized.system_audio_device
             || self.system_worker.target_sample_rate() != sanitized.sample_rate
         {
             self.system_worker.stop_and_join();
@@ -83,7 +84,8 @@ impl AudioCaptureManager {
             self.system_worker.set_muted(sanitized.system_audio_muted);
         }
 
-        if self.mic_worker.device_id() != sanitized.microphone_device
+        if self.mic_worker.is_finished()
+            || self.mic_worker.device_id() != sanitized.microphone_device
             || self.mic_worker.target_sample_rate() != sanitized.sample_rate
         {
             self.mic_worker.stop_and_join();

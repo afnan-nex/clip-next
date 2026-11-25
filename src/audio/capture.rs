@@ -351,6 +351,12 @@ impl AudioCaptureWorkerHandle {
         self.target_sample_rate
     }
 
+    pub fn is_finished(&self) -> bool {
+        self.join_handle
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+
     pub fn shared(&self) -> &Arc<AudioStreamSharedState> {
         &self.shared
     }
@@ -406,10 +412,15 @@ fn run_wasapi_worker_loop(
             continue;
         }
 
-        match run_active_capture_session(&config, &stop_flag, &shared) {
+        match run_active_capture_session(&config, &stop_flag, &shared, &mut backoff_ms) {
             Ok(()) => {
                 // Clean exit requested by stop_flag.
                 break;
+            }
+            Err(SessionExit::Disabled) => {
+                // Stream was disabled while active; park in the outer idle-wait loop.
+                backoff_ms = RECOVERY_BACKOFF_MIN_MS;
+                continue;
             }
             Err(SessionExit::DeviceInvalidated(reason)) => {
                 tracing::warn!(
@@ -450,6 +461,7 @@ fn run_wasapi_worker_loop(
 }
 
 enum SessionExit {
+    Disabled,
     DeviceInvalidated(String),
     RecoverableError(String),
 }
@@ -458,6 +470,7 @@ fn run_active_capture_session(
     config: &AudioWorkerConfig,
     stop_flag: &Arc<AtomicBool>,
     shared: &Arc<AudioStreamSharedState>,
+    backoff_ms: &mut u64,
 ) -> Result<(), SessionExit> {
     let (device, fell_back) = resolve_endpoint(config.kind.endpoint_direction(), &config.device_id)
         .map_err(|e| SessionExit::RecoverableError(format!("{e:#}")))?;
@@ -507,6 +520,9 @@ fn run_active_capture_session(
         .start_stream()
         .map_err(|e| map_wasapi_exit(e, "start_stream"))?;
 
+    // Healthy session started; reset recovery backoff so future disconnects retry promptly.
+    *backoff_ms = RECOVERY_BACKOFF_MIN_MS;
+
     if fell_back {
         shared.set_warning(Some(format!(
             "{} configured device not found; using default endpoint",
@@ -526,7 +542,7 @@ fn run_active_capture_session(
     while !stop_flag.load(Ordering::Relaxed) {
         if !shared.is_enabled() {
             let _ = audio_client.stop_stream();
-            return Ok(());
+            return Err(SessionExit::Disabled);
         }
 
         match event_handle.wait_for_event(20) {
