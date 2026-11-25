@@ -9,10 +9,10 @@ Requirements for initial production-ready Windows x64 release. Each maps to road
 
 ### Foundation & Media Discovery
 
-- [ ] **FND-01**: Application runs as a standalone Rust (`egui`/`eframe`) Windows x64 desktop binary with strict STA UI / MTA media thread isolation and zero OBS or internet dependency
-- [ ] **FND-02**: Application discovers bundled `bin/ffmpeg.exe` and `bin/ffprobe.exe` relative to the executable, verifies versions and supported encoders (`libx264`, `libx265`, NVENC, Quick Sync, AMF) via 1-frame startup runtime probes, and never depends on system-installed FFmpeg
-- [ ] **FND-03**: Application persists user preferences atomically in `config/settings.json` via Serde (general, recording, audio, compression, advanced settings) and resolves devices dynamically
-- [ ] **FND-04**: Application writes structured diagnostic logs to `logs/` and validates output folder writability and available disk space before recording or compression
+- [x] **FND-01**: Application runs as a standalone Rust (`egui`/`eframe`) Windows x64 desktop binary with strict STA UI / MTA media thread isolation and zero OBS or internet dependency
+- [x] **FND-02**: Application discovers bundled `bin/ffmpeg.exe` and `bin/ffprobe.exe` relative to the executable, verifies versions and supported encoders (`libx264`, `libx265`, NVENC, Quick Sync, AMF) via 1-frame startup runtime probes, and never depends on system-installed FFmpeg
+- [x] **FND-03**: Application persists user preferences atomically in `config/settings.json` via Serde (general, recording, audio, compression, advanced settings) and resolves devices dynamically
+- [x] **FND-04**: Application writes structured diagnostic logs to `logs/` and validates output folder writability and available disk space before recording or compression
 - [ ] **FND-05**: Application bundles required FFmpeg license notices (`bin/licenses/`, `docs/ffmpeg-licensing.md`) and ships both portable `.zip` and standalone Windows installer builds
 
 ### Window & Display Sources
@@ -99,10 +99,10 @@ Which phases cover which requirements. Updated during roadmap creation.
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| FND-01 | Phase 1 | Pending |
-| FND-02 | Phase 1 | Pending |
-| FND-03 | Phase 1 | Pending |
-| FND-04 | Phase 1 | Pending |
+| FND-01 | Phase 1 | Complete |
+| FND-02 | Phase 1 | Complete |
+| FND-03 | Phase 1 | Complete |
+| FND-04 | Phase 1 | Complete |
 | FND-05 | Phase 8 | Pending |
 | SRC-01 | Phase 2 | Pending |
 | SRC-02 | Phase 2 | Pending |
