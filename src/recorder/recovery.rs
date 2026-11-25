@@ -58,7 +58,7 @@ pub fn allocate_unique_recording_paths_with_stem(
     })
 }
 
-fn next_available_path(dir: &Path, stem: &str, ext: &str) -> std::io::Result<PathBuf> {
+pub fn next_available_path(dir: &Path, stem: &str, ext: &str) -> std::io::Result<PathBuf> {
     let candidate = dir.join(format!("{stem}.{ext}"));
     if !candidate.exists() {
         return Ok(candidate);

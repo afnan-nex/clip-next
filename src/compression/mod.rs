@@ -1,4 +1,5 @@
 pub mod bitrate;
+pub mod job;
 pub mod presets;
 pub mod probe;
 
@@ -8,6 +9,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use bitrate::{calculate_bitrate_plan, container_overhead_fraction, preflight_output_disk};
+pub use job::{
+    CompressionJobConfig, CompressionJobHandle, CompressionProgress, start_compression_job,
+    verify_compression_size,
+};
 pub use presets::{
     CompressionPasses, build_compression_passes, is_hardware_encoder, resolve_video_encoder,
     software_fallback_encoder, validate_container_codecs,
