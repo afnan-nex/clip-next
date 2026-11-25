@@ -1,0 +1,18 @@
+# Build artifacts
+/target/
+*.pdb
+
+# Staged FFmpeg/FFprobe binaries (licenses/ remains tracked for GPL compliance)
+/bin/*.exe
+
+# Runtime & user directories
+/logs/
+/temp/
+/recordings/
+/config/*.json
+/config/*.ron
+
+# IDE / OS artifacts
+.vs/
+*.user
+Thumbs.db
