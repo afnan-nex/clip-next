@@ -3,13 +3,20 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio_util::sync::CancellationToken;
 
+use crate::audio::AudioCaptureManager;
+use crate::audio::devices::{
+    enumerate_microphone_devices, enumerate_playback_devices, start_device_watcher,
+};
 use crate::capture::enumeration::EnumerationResult;
 use crate::capture::{CaptureManagerHandle, PreviewSlot};
 use crate::encoder::discovery;
-use crate::recorder::{RecordingSessionConfig, RecordingSessionHandle, RecordingSessionStatus};
+use crate::recorder::{
+    AudioCodec, RecordingSessionConfig, RecordingSessionHandle, RecordingSessionStatus,
+};
 use crate::storage::{self, AppPaths, AppSettings, DEFAULT_MIN_FREE_BYTES};
 use crate::ui::{self, PreviewPresenter, SourcesUiState, UiAction};
 use crate::utils::{
@@ -163,6 +170,9 @@ impl UniversalRecorderApp {
             }
             UiAction::SaveSettings(settings) => Some(CoordinatorCommand::SaveSettings(settings)),
             UiAction::RefreshSources => Some(CoordinatorCommand::Ui(UiCommand::RefreshSources)),
+            UiAction::RefreshAudioDevices => {
+                Some(CoordinatorCommand::Ui(UiCommand::RefreshAudioDevices))
+            }
             UiAction::SelectSource(source) => {
                 Some(CoordinatorCommand::Ui(UiCommand::SelectSource(source)))
             }
@@ -225,6 +235,15 @@ impl UniversalRecorderApp {
                                 "Coordinator command channel full or disconnected; dropping RefreshSources"
                             );
                         }
+                    }
+                }
+                UiAction::RefreshAudioDevices => {
+                    if let Some(cmd) = Self::translate_action(UiAction::RefreshAudioDevices)
+                        && self.cmd_tx.try_send(cmd).is_err()
+                    {
+                        tracing::warn!(
+                            "Coordinator command channel full or disconnected; dropping RefreshAudioDevices"
+                        );
                     }
                 }
                 UiAction::SelectSource(source) => {
@@ -377,8 +396,23 @@ async fn run_coordinator_loop(
     let mut current_settings = initial_settings;
     let mut active_capture: Option<CaptureManagerHandle> = None;
     let mut active_recording: Option<RecordingSessionHandle> = None;
+    let mut audio_manager = AudioCaptureManager::new(&current_settings.audio);
     let mut telemetry_tick = tokio::time::interval(Duration::from_millis(200));
     telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut audio_telemetry_tick = tokio::time::interval(Duration::from_millis(16));
+    audio_telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let hotplug_notify = Arc::new(Notify::new());
+    let hotplug_tx = Arc::clone(&hotplug_notify);
+    let _device_watcher = match start_device_watcher(move |_device_id| {
+        hotplug_tx.notify_one();
+    }) {
+        Ok(watcher) => Some(watcher),
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to register WASAPI hot-plug device watcher");
+            None
+        }
+    };
 
     // 1. Startup output directory validation
     run_disk_validation(
@@ -386,6 +420,13 @@ async fn run_coordinator_loop(
         &snapshot,
         &ui_ctx_slot,
     );
+
+    // 1b. Startup audio endpoint enumeration & initial telemetry
+    refresh_audio_devices(&snapshot, &ui_ctx_slot);
+    if let Ok(mut guard) = snapshot.write() {
+        guard.audio_telemetry = audio_manager.telemetry_snapshot();
+    }
+    notify_ui(&ui_ctx_slot);
 
     // 2. Startup window & display enumeration on MTA worker
     if !cancel_token.is_cancelled() {
@@ -416,10 +457,32 @@ async fn run_coordinator_loop(
                 poll_active_recording(
                     &mut active_recording,
                     &mut active_capture,
+                    &audio_manager,
                     &current_settings,
                     &snapshot,
                     &ui_ctx_slot,
                 ).await;
+                continue;
+            }
+            _ = audio_telemetry_tick.tick() => {
+                let tel = audio_manager.telemetry_snapshot();
+                let changed = if let Ok(mut guard) = snapshot.write() {
+                    if guard.audio_telemetry != tel {
+                        guard.audio_telemetry = tel;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if changed {
+                    notify_ui(&ui_ctx_slot);
+                }
+                continue;
+            }
+            _ = hotplug_notify.notified() => {
+                refresh_audio_devices(&snapshot, &ui_ctx_slot);
                 continue;
             }
         };
@@ -438,8 +501,7 @@ async fn run_coordinator_loop(
                 }
             }
             CoordinatorCommand::Ui(UiCommand::RefreshAudioDevices) => {
-                // Audio device refresh wiring is completed in Wave 3.
-                tracing::debug!("RefreshAudioDevices command received");
+                refresh_audio_devices(&snapshot, &ui_ctx_slot);
             }
             CoordinatorCommand::Ui(UiCommand::SelectSource(source)) => {
                 if active_recording.is_some() {
@@ -554,6 +616,7 @@ async fn run_coordinator_loop(
                     false,
                     &paths,
                     &current_settings,
+                    &audio_manager,
                     &mut active_recording,
                     &mut active_capture,
                     &preview_slot,
@@ -568,6 +631,7 @@ async fn run_coordinator_loop(
                     true,
                     &paths,
                     &current_settings,
+                    &audio_manager,
                     &mut active_recording,
                     &mut active_capture,
                     &preview_slot,
@@ -603,6 +667,7 @@ async fn run_coordinator_loop(
                 stop_recording_session(
                     &mut active_recording,
                     &mut active_capture,
+                    &audio_manager,
                     &current_settings,
                     &snapshot,
                     &ui_ctx_slot,
@@ -611,9 +676,12 @@ async fn run_coordinator_loop(
             }
             CoordinatorCommand::SaveSettings(new_settings) => {
                 current_settings = (*new_settings).clone();
+                current_settings.audio.clamp_validated();
+                audio_manager.apply_settings(&current_settings.audio);
                 preview_slot.set_enabled(current_settings.advanced.preview_enabled);
                 if let Ok(mut guard) = snapshot.write() {
                     guard.preview_enabled = current_settings.advanced.preview_enabled;
+                    guard.audio_telemetry = audio_manager.telemetry_snapshot();
                 }
 
                 let settings_path = paths.config_dir().join("settings.json");
@@ -645,11 +713,14 @@ async fn run_coordinator_loop(
     stop_recording_session(
         &mut active_recording,
         &mut active_capture,
+        &audio_manager,
         &current_settings,
         &snapshot,
         &ui_ctx_slot,
     )
     .await;
+
+    audio_manager.shutdown();
 
     if let Some(mut handle) = active_capture.take() {
         handle.stop();
@@ -698,6 +769,7 @@ async fn start_recording_session(
     force_software: bool,
     paths: &AppPaths,
     current_settings: &AppSettings,
+    audio_manager: &AudioCaptureManager,
     active_recording: &mut Option<RecordingSessionHandle>,
     active_capture: &mut Option<CaptureManagerHandle>,
     preview_slot: &Arc<PreviewSlot>,
@@ -756,7 +828,10 @@ async fn start_recording_session(
     }
     notify_ui(ui_ctx_slot);
 
-    let config = RecordingSessionConfig::new(
+    let audio_mode = current_settings.audio.effective_output_mode();
+    let audio_consumers = audio_manager.attach_recording_streams(audio_mode);
+
+    let mut config = RecordingSessionConfig::new(
         paths.ffmpeg_exe().to_path_buf(),
         current_settings.recording.clone(),
         hardware_encoding,
@@ -765,6 +840,11 @@ async fn start_recording_session(
         source_width,
         source_height,
     );
+    config.audio_mode = audio_mode;
+    config.audio_codec = AudioCodec::Aac;
+    config.audio_sample_rate = audio_manager.sample_rate();
+    config.system_audio_rx = audio_consumers.system;
+    config.mic_audio_rx = audio_consumers.mic;
 
     match RecordingSessionHandle::start_with_cancel(config, cancel_token.clone()).await {
         Ok(session) => {
@@ -787,6 +867,7 @@ async fn start_recording_session(
             *active_recording = Some(session);
         }
         Err(err) => {
+            audio_manager.detach_recording_streams();
             tracing::error!(error = %err, "Failed to start recording session");
             if let Ok(mut guard) = snapshot.write() {
                 guard.recording_state = RecordingState::Failed;
@@ -807,6 +888,7 @@ async fn start_recording_session(
 async fn poll_active_recording(
     active_recording: &mut Option<RecordingSessionHandle>,
     active_capture: &mut Option<CaptureManagerHandle>,
+    audio_manager: &AudioCaptureManager,
     current_settings: &AppSettings,
     snapshot: &Arc<RwLock<AppSnapshot>>,
     ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
@@ -827,6 +909,7 @@ async fn poll_active_recording(
             let final_status = done_session.stop().await;
             apply_recording_status(snapshot, &final_status);
         }
+        audio_manager.detach_recording_streams();
         if !current_settings.advanced.preview_enabled
             && let Some(mut handle) = active_capture.take()
         {
@@ -845,6 +928,7 @@ async fn poll_active_recording(
 async fn stop_recording_session(
     active_recording: &mut Option<RecordingSessionHandle>,
     active_capture: &mut Option<CaptureManagerHandle>,
+    audio_manager: &AudioCaptureManager,
     current_settings: &AppSettings,
     snapshot: &Arc<RwLock<AppSnapshot>>,
     ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
@@ -867,6 +951,8 @@ async fn stop_recording_session(
             ui_ctx_slot,
         );
     }
+
+    audio_manager.detach_recording_streams();
 
     if !current_settings.advanced.preview_enabled
         && let Some(mut handle) = active_capture.take()
@@ -1058,6 +1144,38 @@ pub(crate) fn apply_enumeration_result(
     }
 }
 
+fn refresh_audio_devices(
+    snapshot: &Arc<RwLock<AppSnapshot>>,
+    ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
+) {
+    let playback = match enumerate_playback_devices() {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to enumerate WASAPI playback devices");
+            Vec::new()
+        }
+    };
+    let mics = match enumerate_microphone_devices() {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to enumerate WASAPI microphone devices");
+            Vec::new()
+        }
+    };
+
+    tracing::debug!(
+        playback_count = playback.len(),
+        mic_count = mics.len(),
+        "Refreshed WASAPI audio endpoints"
+    );
+
+    if let Ok(mut guard) = snapshot.write() {
+        guard.playback_devices = playback;
+        guard.mic_devices = mics;
+    }
+    notify_ui(ui_ctx_slot);
+}
+
 fn notify_ui(ui_ctx_slot: &Arc<OnceLock<egui::Context>>) {
     if let Some(ctx) = ui_ctx_slot.get() {
         ctx.request_repaint();
@@ -1160,6 +1278,7 @@ mod tests {
             UiAction::ValidateOutputDir(dir.clone()),
             UiAction::SaveSettings(Box::new(settings.clone())),
             UiAction::RefreshSources,
+            UiAction::RefreshAudioDevices,
             UiAction::SelectSource(selected.clone()),
             UiAction::SetPreviewEnabled(false),
             UiAction::RestoreMinimizedWindow(WindowId(777)),
@@ -1192,6 +1311,10 @@ mod tests {
         assert_eq!(
             rx.try_recv().expect("recv 4"),
             CoordinatorCommand::Ui(UiCommand::RefreshSources)
+        );
+        assert_eq!(
+            rx.try_recv().expect("recv 4b"),
+            CoordinatorCommand::Ui(UiCommand::RefreshAudioDevices)
         );
         assert_eq!(
             rx.try_recv().expect("recv 5"),

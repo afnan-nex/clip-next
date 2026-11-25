@@ -14,8 +14,8 @@ use eframe::egui;
 use crate::capture::{PreviewSlot, describe_status};
 use crate::storage::AppSettings;
 use crate::utils::{
-    AppSnapshot, CaptureStatus, EncoderStatus, NavView, RecordingState, SelectedSource, ThemeMode,
-    WindowCompatibility, WindowSourceInfo,
+    AppSnapshot, AudioMeterLevel, AudioStreamHealth, CaptureStatus, EncoderStatus, NavView,
+    RecordingState, SelectedSource, ThemeMode, WindowCompatibility, WindowSourceInfo,
 };
 
 const MAX_ICON_CACHE_ENTRIES: usize = 256;
@@ -28,6 +28,7 @@ pub enum UiAction {
     SaveSettings(Box<AppSettings>),
     SelectView(NavView),
     RefreshSources,
+    RefreshAudioDevices,
     SelectSource(SelectedSource),
     SetPreviewEnabled(bool),
     RestoreMinimizedWindow(crate::utils::WindowId),
@@ -472,6 +473,171 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{:.1} MB", b / MIB)
     }
+}
+
+/// Convert linear amplitude `[0.0, 1.0]` to normalized `[0.0, 1.0]` meter fill over `[-60 dB, 0 dB]`.
+fn linear_to_meter_fraction(linear: f32) -> (f32, f32) {
+    let clamped = linear.clamp(0.0, 1.0);
+    if clamped <= 1e-6 {
+        return (0.0, -60.0);
+    }
+    let db = (20.0 * clamped.log10()).clamp(-60.0, 0.0);
+    ((db + 60.0) / 60.0, db)
+}
+
+/// Render a compact colored badge for an `AudioStreamHealth` state (`AUD-04`, `D-04`).
+pub fn audio_health_badge(ui: &mut egui::Ui, health: &AudioStreamHealth) {
+    let (ok, warn, err, muted) = semantic_colors(ui);
+    let color = match health {
+        AudioStreamHealth::Disabled => muted,
+        AudioStreamHealth::Active => ok,
+        AudioStreamHealth::IdleSilence => muted,
+        AudioStreamHealth::DisconnectedRecovering => warn,
+        AudioStreamHealth::Error(_) => err,
+    };
+    ui.colored_label(color, format!("[{}]", health.label()));
+}
+
+/// Render a stereo live Peak/RMS audio meter bar with health status (`AUD-03`, `D-04`).
+pub fn render_audio_meter_bar(
+    ui: &mut egui::Ui,
+    label: &str,
+    meter: &AudioMeterLevel,
+    health: &AudioStreamHealth,
+) {
+    let (ok, warn, err, _) = semantic_colors(ui);
+    let peak_max = meter.peak_l.max(meter.peak_r);
+    let (_, peak_db) = linear_to_meter_fraction(peak_max);
+
+    ui.horizontal(|ui| {
+        ui.strong(label);
+        audio_health_badge(ui, health);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let db_text = if peak_max <= 1e-4 {
+                "-∞ dB".to_string()
+            } else {
+                format!("{peak_db:.1} dB")
+            };
+            ui.monospace(db_text);
+        });
+    });
+
+    let bar_height = 14.0;
+    let desired_size = egui::vec2(ui.available_width().max(120.0), bar_height);
+    let (rect, _resp) = ui.allocate_exact_size(desired_size, egui::Sense::hover());
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let bg_color = if ui.visuals().dark_mode {
+            egui::Color32::from_rgb(30, 34, 42)
+        } else {
+            egui::Color32::from_rgb(226, 232, 240)
+        };
+        painter.rect_filled(rect, 3.0, bg_color);
+
+        let half_h = (rect.height() - 2.0) * 0.5;
+        let channels = [
+            (
+                egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), half_h)),
+                meter.rms_l,
+                meter.peak_l,
+            ),
+            (
+                egui::Rect::from_min_size(
+                    egui::pos2(rect.min.x, rect.min.y + half_h + 2.0),
+                    egui::vec2(rect.width(), half_h),
+                ),
+                meter.rms_r,
+                meter.peak_r,
+            ),
+        ];
+
+        for (ch_rect, rms, peak) in channels {
+            let (rms_frac, _) = linear_to_meter_fraction(rms);
+            let (peak_frac, peak_ch_db) = linear_to_meter_fraction(peak);
+
+            let bar_color = if peak_ch_db > -3.0 {
+                err
+            } else if peak_ch_db > -12.0 {
+                warn
+            } else {
+                ok
+            };
+
+            if rms_frac > 0.0 {
+                let rms_rect = egui::Rect::from_min_size(
+                    ch_rect.min,
+                    egui::vec2(ch_rect.width() * rms_frac, ch_rect.height()),
+                );
+                painter.rect_filled(rms_rect, 2.0, bar_color);
+            }
+
+            if peak_frac > 0.0 {
+                let peak_x = ch_rect.min.x + ch_rect.width() * peak_frac;
+                let peak_rect = egui::Rect::from_min_size(
+                    egui::pos2((peak_x - 2.0).max(ch_rect.min.x), ch_rect.min.y),
+                    egui::vec2(2.0, ch_rect.height()),
+                );
+                painter.rect_filled(peak_rect, 1.0, bar_color.linear_multiply(1.35));
+            }
+        }
+    }
+}
+
+/// Render a compact audio mode, mute/warning indicator, and live peak/RMS meter summary (`D-04`).
+pub fn render_compact_audio_summary(
+    ui: &mut egui::Ui,
+    snapshot: &AppSnapshot,
+    settings: &AppSettings,
+) -> Vec<UiAction> {
+    let mut actions = Vec::new();
+    let (_, warn_color, _, _) = semantic_colors(ui);
+
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Audio:");
+            let effective_mode = settings.audio.effective_output_mode();
+            ui.label(format!(
+                "Mode: {} · {} Hz",
+                effective_mode.label(),
+                settings.audio.sample_rate
+            ));
+            if settings.audio.system_audio_muted {
+                ui.colored_label(warn_color, "[System Muted]");
+            }
+            if settings.audio.microphone_muted {
+                ui.colored_label(warn_color, "[Mic Muted]");
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Audio Settings").clicked() {
+                    actions.push(UiAction::SelectView(NavView::AudioSettings));
+                }
+            });
+        });
+
+        if let Some(warning) = &snapshot.audio_telemetry.warning {
+            ui.colored_label(warn_color, format!("Warning: {warning}"));
+        }
+
+        ui.separator();
+        ui.columns(2, |cols| {
+            render_audio_meter_bar(
+                &mut cols[0],
+                "System Audio",
+                &snapshot.audio_telemetry.system_meter,
+                &snapshot.audio_telemetry.system_health,
+            );
+            render_audio_meter_bar(
+                &mut cols[1],
+                "Microphone",
+                &snapshot.audio_telemetry.mic_meter,
+                &snapshot.audio_telemetry.mic_health,
+            );
+        });
+    });
+
+    actions
 }
 
 /// Dispatch the active navigation view and return any emitted `UiAction`s.

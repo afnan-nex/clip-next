@@ -3,8 +3,9 @@ use eframe::egui;
 use crate::storage::AppSettings;
 use crate::ui::{
     PreviewPresenter, UiAction, can_start_recording, encoder_status_badge, format_bytes,
-    format_elapsed_ms, recording_state_badge, render_live_preview_panel,
-    render_recording_notice_banner, semantic_colors, window_compatibility_badge,
+    format_elapsed_ms, recording_state_badge, render_compact_audio_summary,
+    render_live_preview_panel, render_recording_notice_banner, semantic_colors,
+    window_compatibility_badge,
 };
 use crate::utils::{AppSnapshot, EncoderStatus, NavView, RecordingState, SelectedSource};
 
@@ -198,6 +199,10 @@ pub fn render(
             false,
         ));
 
+        ui.add_space(10.0);
+
+        // Compact Audio Mode & Live Peak/RMS Meters (D-04)
+        actions.extend(render_compact_audio_summary(ui, snapshot, settings));
         ui.add_space(10.0);
 
         // FFmpeg & FFprobe Discovery Summary
