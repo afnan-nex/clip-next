@@ -581,17 +581,13 @@ pub async fn probe_video_encoder(ffmpeg_exe: &Path, encoder: &str, timeout: Dura
 | A3 | A 5-second per-encoder timeout for 1-frame `256x256` null probes avoids startup stalls on broken GPU drivers while allowing genuine cold QSV/NVENC/AMF initialization (verified ~0.5s per probe on this host). | Pattern 4 / Code Example 5 | Low — adjustable constant; `kill_on_drop(true)` prevents orphan `ffmpeg.exe` processes on timeout. |
 | A4 | Running `winget install -e --id Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"` from a non-elevated executor triggers a UAC prompt or fails with `0x80070005` unless the user installs it from an elevated shell or approves UAC. | Environment Availability / Pitfall 1 | High if unhandled in plan — planner MUST gate VS Build Tools installation on a `checkpoint:human-action` (or detect if already installed) so execution doesn't fail silently. |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
-1. **Administrator / UAC Elevation for VS 2022 Build Tools & Windows SDK**
-   - What we know: On 2026-11-25, `rustc`/`cargo`/`rustup` are absent, `cl.exe`/`link.exe`/`rc.exe` are absent, `Windows Kits\10` is absent, and current PowerShell reports `IsAdmin=False`. Both `Rustlang.Rustup` (`1.29.3`) and `Microsoft.VisualStudio.2022.BuildTools` (`17.14.45`) are available in `winget`, and `C:` has `61.38 GB` free.
-   - What's unclear: Whether automated `winget install Microsoft.VisualStudio.2022.BuildTools` will prompt interactively via UAC or fail under non-elevated execution.
-   - Recommendation: Plan Wave 0 as two explicit steps: (1) automated non-admin setup (`Rustlang.Rustup` installation + `scripts/setup-ffmpeg.ps1` staging `Gyan.dev` `9.0.2-essentials` into `bin/` + `.gitignore`), and (2) `VCTools` + Windows SDK installation gated by a clean `checkpoint:human-action` if `vswhere` / `link.exe` is still absent after non-elevated check.
+1. **Administrator / UAC Elevation for VS 2022 Build Tools & Windows SDK — RESOLVED:**
+   - Resolved via `01-01-PLAN.md` Task 1 & Task 2 (`checkpoint:human-action`, `gate="blocking-human"`): Task 1 installs `Rustlang.Rustup` (`1.29.3`) per-user, stages `bin/ffmpeg.exe` + `bin/ffprobe.exe`, and attempts VS 2022 `VCTools` + Windows SDK installation; if non-admin UAC blocks `VCTools`, Task 2 pauses cleanly for an elevated `winget install` and verifies `cl.exe`/`link.exe`/`rc.exe` before Wave 2 proceeds.
 
-2. **`RoInitialize` exact return type in `windows 0.62.2` (`Result<()>` vs `HRESULT`)**
-   - What we know: `CoInitializeEx` returns `HRESULT` in `windows 0.62.2` `[CITED: docs.rs/windows/0.62.2]`; `RoInitialize` typically projects as `Result<()>` in `windows` (or `HRESULT` in `windows-sys`).
-   - What's unclear: Exact generated return type for `windows::Win32::System::WinRT::RoInitialize` in `0.62.2` until `cargo check` compiles locally.
-   - Recommendation: Keep `utils::com` isolated in one ~60-line file and verify immediately with `cargo check` once the Rust + MSVC toolchain is installed.
+2. **`RoInitialize` exact return type in `windows 0.62.2` (`Result<()>` vs `HRESULT`) — RESOLVED:**
+   - Resolved via `01-02-PLAN.md` Task 2: `utils::com` isolates WinRT/COM MTA initialization (`ComMtaGuard` using `CoInitializeEx` returning `HRESULT`, plus `RoInitialize` handled via `Result<()>` / `HRESULT` check verified directly on first `cargo check` compilation in Wave 2).
 
 ## Environment Availability
 
