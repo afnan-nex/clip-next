@@ -230,6 +230,13 @@ mod tests {
     #[test]
     fn send_sync_dto_bounds() {
         assert_send_sync::<WindowId>();
+        assert_send_sync::<SourceRect>();
+        assert_send_sync::<IconBitmap>();
+        assert_send_sync::<WindowCompatibility>();
+        assert_send_sync::<WindowSourceInfo>();
+        assert_send_sync::<DisplayTarget>();
+        assert_send_sync::<DisplaySourceInfo>();
+        assert_send_sync::<SelectedSource>();
         assert_send_sync::<AppSnapshot>();
         assert_send_sync::<UiCommand>();
         assert_send_sync::<DiscoveryReport>();

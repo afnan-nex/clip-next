@@ -267,3 +267,106 @@ pub fn enumerate_all() -> EnumerationResult {
         windows: enumerate_windows(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_utf16_handles_nul_empty_and_unpaired_surrogates() {
+        assert_eq!(decode_utf16_null_trimmed(&[]), "");
+        assert_eq!(decode_utf16_null_trimmed(&[0, b'a' as u16]), "");
+
+        let ascii_with_nul = [b'H' as u16, b'i' as u16, 0, b'X' as u16];
+        assert_eq!(decode_utf16_null_trimmed(&ascii_with_nul), "Hi");
+
+        // Unpaired high surrogate 0xD800 followed by 'A' and NUL
+        let unpaired = [0xD800, b'A' as u16, 0];
+        let decoded = decode_utf16_null_trimmed(&unpaired);
+        assert_eq!(decoded, "\u{FFFD}A");
+    }
+
+    #[test]
+    fn compute_entire_desktop_bounds_handles_empty_single_and_adjacent_monitors() {
+        assert_eq!(compute_entire_desktop_bounds(&[]), None);
+
+        let single = vec![DisplaySourceInfo {
+            target: DisplayTarget::Monitor(1),
+            name: "Display 1 (Primary)".to_string(),
+            device_name: r"\\.\DISPLAY1".to_string(),
+            bounds: SourceRect {
+                left: 0,
+                top: 0,
+                width: 1920,
+                height: 1080,
+            },
+            dpi: 96,
+            scale_percent: 100,
+            is_primary: true,
+        }];
+        assert_eq!(
+            compute_entire_desktop_bounds(&single),
+            Some(SourceRect {
+                left: 0,
+                top: 0,
+                width: 1920,
+                height: 1080,
+            })
+        );
+
+        let dual = vec![
+            DisplaySourceInfo {
+                target: DisplayTarget::Monitor(1),
+                name: "Display 1".to_string(),
+                device_name: r"\\.\DISPLAY1".to_string(),
+                bounds: SourceRect {
+                    left: -1920,
+                    top: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                dpi: 96,
+                scale_percent: 100,
+                is_primary: false,
+            },
+            DisplaySourceInfo {
+                target: DisplayTarget::Monitor(2),
+                name: "Display 2 (Primary)".to_string(),
+                device_name: r"\\.\DISPLAY2".to_string(),
+                bounds: SourceRect {
+                    left: 0,
+                    top: 0,
+                    width: 2560,
+                    height: 1440,
+                },
+                dpi: 120,
+                scale_percent: 125,
+                is_primary: true,
+            },
+        ];
+        assert_eq!(
+            compute_entire_desktop_bounds(&dual),
+            Some(SourceRect {
+                left: -1920,
+                top: 0,
+                width: 4480,
+                height: 1440,
+            })
+        );
+    }
+
+    #[test]
+    fn enumerate_all_smoke_preserves_z_order() {
+        let result = enumerate_all();
+
+        for (idx, win) in result.windows.iter().enumerate() {
+            assert_eq!(win.z_order, idx);
+            assert!(!win.title.trim().is_empty());
+        }
+
+        if let Some(first_display) = result.displays.first() {
+            assert_eq!(first_display.target, DisplayTarget::EntireDesktop);
+            assert!(result.displays.len() >= 2);
+        }
+    }
+}
