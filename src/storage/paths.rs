@@ -1,6 +1,9 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_PROBE_ID: AtomicU64 = AtomicU64::new(0);
 
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -230,7 +233,8 @@ fn is_cargo_target_dir(exe_dir: &Path) -> bool {
 
 /// Probe whether `dir` allows creating and deleting a file via `create_new(true)`.
 pub fn probe_dir_writable(dir: &Path) -> bool {
-    let probe_path = dir.join(format!(".write_probe.{}", std::process::id()));
+    let seq = NEXT_PROBE_ID.fetch_add(1, Ordering::Relaxed);
+    let probe_path = dir.join(format!(".write_probe.{}.{seq}", std::process::id()));
     match fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -297,7 +301,8 @@ pub fn validate_output_directory(
         source,
     })?;
 
-    let probe_path = dir.join(format!(".ur_output_probe.{}", std::process::id()));
+    let seq = NEXT_PROBE_ID.fetch_add(1, Ordering::Relaxed);
+    let probe_path = dir.join(format!(".ur_output_probe.{}.{seq}", std::process::id()));
     let mut probe_file = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
