@@ -12,7 +12,10 @@ use std::path::PathBuf;
 use eframe::egui;
 
 use crate::storage::AppSettings;
-use crate::utils::{AppSnapshot, EncoderStatus, NavView, SelectedSource, ThemeMode, WindowSourceInfo};
+use crate::utils::{
+    AppSnapshot, EncoderStatus, NavView, SelectedSource, ThemeMode, WindowCompatibility,
+    WindowSourceInfo,
+};
 
 const MAX_ICON_CACHE_ENTRIES: usize = 256;
 
@@ -168,6 +171,17 @@ pub fn encoder_status_badge(ui: &mut egui::Ui, status: &EncoderStatus) {
         EncoderStatus::Pending => ("Pending", muted),
     };
     ui.colored_label(color, text);
+}
+
+/// Render a compact colored compatibility badge for an enumerated window source.
+pub fn window_compatibility_badge(ui: &mut egui::Ui, compat: WindowCompatibility) {
+    let (ok, warn, err, _) = semantic_colors(ui);
+    let color = match compat {
+        WindowCompatibility::Ready => ok,
+        WindowCompatibility::MinimizedExperimental => warn,
+        WindowCompatibility::ElevatedUipi => err,
+    };
+    ui.colored_label(color, compat.label());
 }
 
 /// Format a byte count into human-readable `GB` or `MB`.

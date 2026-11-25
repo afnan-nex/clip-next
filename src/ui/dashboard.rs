@@ -1,8 +1,10 @@
 use eframe::egui;
 
 use crate::storage::AppSettings;
-use crate::ui::{UiAction, encoder_status_badge, format_bytes};
-use crate::utils::{AppSnapshot, EncoderStatus, NavView};
+use crate::ui::{
+    UiAction, encoder_status_badge, format_bytes, semantic_colors, window_compatibility_badge,
+};
+use crate::utils::{AppSnapshot, EncoderStatus, NavView, SelectedSource};
 
 /// Render the Phase 1 Dashboard operational overview from immutable `AppSnapshot` and `AppSettings`.
 pub fn render(ui: &mut egui::Ui, snapshot: &AppSnapshot, settings: &AppSettings) -> Vec<UiAction> {
@@ -51,6 +53,72 @@ pub fn render(ui: &mut egui::Ui, snapshot: &AppSnapshot, settings: &AppSettings)
         });
 
         ui.add_space(12.0);
+
+        // Active Capture Source Summary
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.strong("Active Capture Source");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let button_label = if snapshot.selected_source.is_some() {
+                        "Change Capture Source"
+                    } else {
+                        "Select Capture Source"
+                    };
+                    if ui.button(button_label).clicked() {
+                        actions.push(UiAction::SelectView(NavView::CaptureSources));
+                    }
+                });
+            });
+            ui.separator();
+
+            match &snapshot.selected_source {
+                Some(SelectedSource::Window(win)) => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(&win.title);
+                        ui.weak(format!("({} · PID {})", win.process_name, win.pid));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!(
+                            "Dimensions: {}x{}",
+                            win.bounds.width, win.bounds.height
+                        ));
+                        ui.label("·");
+                        if snapshot.selected_window_missing {
+                            let (_, _, err_color, _) = semantic_colors(ui);
+                            ui.colored_label(
+                                err_color,
+                                "Closed / Missing (window no longer open)",
+                            );
+                        } else {
+                            window_compatibility_badge(ui, win.compatibility);
+                        }
+                    });
+                }
+                Some(SelectedSource::Display(disp)) => {
+                    let (ok_color, _, _, _) = semantic_colors(ui);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(&disp.name);
+                        if disp.is_primary {
+                            ui.colored_label(ok_color, "[Primary]");
+                        }
+                    });
+                    ui.label(format!(
+                        "Dimensions: {}x{} · Pos ({}, {}) · {}% DPI",
+                        disp.bounds.width,
+                        disp.bounds.height,
+                        disp.bounds.left,
+                        disp.bounds.top,
+                        disp.scale_percent
+                    ));
+                }
+                None => {
+                    ui.weak("No capture source selected");
+                }
+            }
+        });
+
+        ui.add_space(10.0);
 
         // FFmpeg & FFprobe Discovery Summary
         egui::Frame::group(ui.style()).show(ui, |ui| {
