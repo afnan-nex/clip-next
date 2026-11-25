@@ -407,10 +407,14 @@ fn spawn_pacer_thread(
                     was_paused = false;
                 }
 
-                if let Some(frame) = pacer.poll_tick(now_hns, &frame_slot) {
+                if let Some((frame, repeat_count)) =
+                    pacer.poll_tick_catchup(now_hns, &frame_slot, fps as u64)
+                {
                     let normalized = normalize_bgra_frame(&frame, pipe_w, pipe_h, &mut scratch);
                     if let Ok(queue_guard) = pipe_queue_slot.lock() {
-                        let _ = queue_guard.push_drop_oldest(normalized.to_vec());
+                        for _ in 0..repeat_count {
+                            queue_guard.push_drop_oldest(normalized.to_vec());
+                        }
                     }
                 }
 

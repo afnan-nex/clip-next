@@ -140,6 +140,8 @@ pub struct QpcCfrPacer {
     fps: u32,
     frame_interval_hns: u64,
     session_start_hns: u64,
+    anchor_hns: u64,
+    anchor_frame_index: u64,
     next_tick_hns: u64,
     paused_accum_hns: u64,
     pause_started_hns: Option<u64>,
@@ -156,12 +158,22 @@ impl QpcCfrPacer {
             fps,
             frame_interval_hns,
             session_start_hns: now_hns,
+            anchor_hns: now_hns,
+            anchor_frame_index: 0,
             next_tick_hns: now_hns,
             paused_accum_hns: 0,
             pause_started_hns: None,
             last_frame: None,
             emitted_frames: 0,
         }
+    }
+
+    /// Computes exact rational tick deadline in HNS for `frame_index` relative to `anchor_hns`
+    /// without cumulative integer-division truncation drift.
+    fn tick_deadline_hns(&self, frame_index: u64) -> u64 {
+        let delta_frames = frame_index.saturating_sub(self.anchor_frame_index) as u128;
+        let offset_hns = (delta_frames * 10_000_000u128 / self.fps as u128) as u64;
+        self.anchor_hns.saturating_add(offset_hns)
     }
 
     /// Configured constant frame rate.
@@ -203,6 +215,8 @@ impl QpcCfrPacer {
             self.paused_accum_hns = self
                 .paused_accum_hns
                 .saturating_add(now_hns.saturating_sub(started));
+            self.anchor_hns = now_hns;
+            self.anchor_frame_index = self.emitted_frames;
             self.next_tick_hns = now_hns;
         }
     }
@@ -227,6 +241,19 @@ impl QpcCfrPacer {
         now_hns: u64,
         slot: &RecordingFrameSlot,
     ) -> Option<RawCaptureFrame> {
+        self.poll_tick_catchup(now_hns, slot, 1)
+            .map(|(frame, _)| frame)
+    }
+
+    /// Polls whether one or more CFR ticks are due at `now_hns`, returning `(frame, repeat_count)`
+    /// capped at `max_catchup.max(1)` so moderate stalls catch up without busy-spinning and
+    /// extreme stalls snap cleanly without unbounded frame bursts.
+    pub fn poll_tick_catchup(
+        &mut self,
+        now_hns: u64,
+        slot: &RecordingFrameSlot,
+        max_catchup: u64,
+    ) -> Option<(RawCaptureFrame, u64)> {
         if self.pause_started_hns.is_some() {
             return None;
         }
@@ -235,23 +262,40 @@ impl QpcCfrPacer {
             return None;
         }
 
-        // Advance next tick without emitting unbounded catch-up bursts after long OS stalls.
-        if now_hns.saturating_sub(self.next_tick_hns) > self.frame_interval_hns.saturating_mul(4) {
-            self.next_tick_hns = now_hns.saturating_add(self.frame_interval_hns);
-        } else {
-            self.next_tick_hns = self.next_tick_hns.saturating_add(self.frame_interval_hns);
-        }
-
         if let Some(fresh) = slot.take_latest() {
             self.last_frame = Some(fresh);
         }
 
-        if let Some(frame) = &self.last_frame {
-            self.emitted_frames = self.emitted_frames.saturating_add(1);
-            Some(frame.clone())
+        let Some(frame) = &self.last_frame else {
+            // Do not accumulate catch-up debt before the first capture frame arrives.
+            self.anchor_hns = now_hns;
+            self.anchor_frame_index = self.emitted_frames;
+            self.next_tick_hns = now_hns;
+            return None;
+        };
+
+        let elapsed_from_anchor = now_hns.saturating_sub(self.anchor_hns);
+        let target_frame_index = self.anchor_frame_index.saturating_add(
+            ((elapsed_from_anchor as u128 * self.fps as u128) / 10_000_000u128) as u64,
+        );
+        let due_frames = target_frame_index
+            .saturating_sub(self.emitted_frames)
+            .saturating_add(1)
+            .max(1);
+        let cap = max_catchup.max(1);
+        let emit_count = due_frames.min(cap);
+
+        self.emitted_frames = self.emitted_frames.saturating_add(emit_count);
+        if due_frames > cap {
+            // Extreme stall beyond cap: re-anchor to `now_hns` so next tick is strictly in the future.
+            self.anchor_hns = now_hns;
+            self.anchor_frame_index = self.emitted_frames;
+            self.next_tick_hns = self.tick_deadline_hns(self.emitted_frames.saturating_add(1));
         } else {
-            None
+            self.next_tick_hns = self.tick_deadline_hns(self.emitted_frames);
         }
+
+        Some((frame.clone(), emit_count))
     }
 
     /// Duration until the next scheduled tick (or `Duration::ZERO` if due now).
@@ -349,5 +393,31 @@ mod tests {
         assert_eq!(out[0], 0); // top-left border
         let center_idx = (4 + 1) * 4;
         assert_eq!(out[center_idx], 0xEF);
+    }
+
+    #[test]
+    fn rational_tick_deadlines_eliminate_60fps_cumulative_drift() {
+        let pacer = QpcCfrPacer::new(60, 1_000_000);
+        // 1 hour at 60 FPS = 216,000 frames -> exact 3,600 seconds = 36,000,000,000 HNS
+        assert_eq!(pacer.tick_deadline_hns(216_000), 1_000_000 + 36_000_000_000);
+    }
+
+    #[test]
+    fn stall_catchup_advances_next_tick_past_now_without_busyspin() {
+        let slot = RecordingFrameSlot::new();
+        let mut pacer = QpcCfrPacer::new(60, 1_000_000);
+        slot.push_latest(dummy_frame(4, 4, 0x22, 1_000_000));
+        assert!(pacer.poll_tick_catchup(1_000_000, &slot, 60).is_some());
+
+        // Simulate a 6-frame (~100ms = 1_000_000 HNS) stall at 60 FPS.
+        let stall_now = 2_000_000;
+        let (_frame, count) = pacer
+            .poll_tick_catchup(stall_now, &slot, 60)
+            .expect("catch-up should emit due frames");
+        assert_eq!(count, 6);
+        assert!(
+            pacer.time_until_next_tick(stall_now) > Duration::ZERO,
+            "next_tick_hns must be strictly in the future after catch-up"
+        );
     }
 }
