@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{RecvTimeoutError, bounded};
 use eframe::egui;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, SW_RESTORE, ShowWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowPlacement, IsIconic, IsWindow, SW_RESTORE, ShowWindow, WINDOWPLACEMENT,
+};
 
 pub use compatibility::{CaptureStatusDescriptor, describe_status, status_guidance};
 pub use display_capture::DxgiDisplayCapture;
@@ -48,6 +50,31 @@ pub fn restore_minimized_window(window_id: WindowId) -> bool {
         }
     }
     true
+}
+
+/// Queries the restored/normal dimensions (`rcNormalPosition`) of `window_id` via `GetWindowPlacement`.
+pub fn query_window_normal_dimensions(window_id: WindowId) -> Option<(u32, u32)> {
+    let hwnd = HWND(window_id.0 as *mut c_void);
+    let mut placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `IsWindow` validates `hwnd`, and `placement.length` is initialized.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+        if GetWindowPlacement(hwnd, &mut placement).is_ok() {
+            let width =
+                (placement.rcNormalPosition.right - placement.rcNormalPosition.left).max(0) as u32;
+            let height =
+                (placement.rcNormalPosition.bottom - placement.rcNormalPosition.top).max(0) as u32;
+            if width >= 2 && height >= 2 {
+                return Some((width, height));
+            }
+        }
+    }
+    None
 }
 
 /// Manages an active native capture session (`WgcWindowCapture` or `DxgiDisplayCapture`),

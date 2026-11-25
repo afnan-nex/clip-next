@@ -652,10 +652,17 @@ fn resolve_source_dimensions(source: &SelectedSource, metrics: &CaptureMetrics) 
         return (metrics.source_width, metrics.source_height);
     }
     match source {
-        SelectedSource::Window(win) => (
-            win.bounds.width.max(2) as u32,
-            win.bounds.height.max(2) as u32,
-        ),
+        SelectedSource::Window(win) => {
+            if (win.is_minimized || win.bounds.width < 200 || win.bounds.height < 64)
+                && let Some((w, h)) = crate::capture::query_window_normal_dimensions(win.id)
+            {
+                return (w, h);
+            }
+            (
+                win.bounds.width.max(2) as u32,
+                win.bounds.height.max(2) as u32,
+            )
+        }
         SelectedSource::Display(disp) => (
             disp.bounds.width.max(2) as u32,
             disp.bounds.height.max(2) as u32,
