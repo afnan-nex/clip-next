@@ -38,11 +38,14 @@ created: 2026-11-25
 
 | Task ID | Plan | Wave | Requirement | Threat Ref | Secure Behavior | Test Type | Automated Command | File Exists | Status |
 |---------|------|------|-------------|------------|-----------------|-----------|-------------------|-------------|--------|
-| 03-01-01 | 01 | 1 | CAP-01 | T-03-01 | Placeholder | unit | `cargo test --lib capture::window_capture` | ❌ W0 | ⬜ pending |
-| 03-02-01 | 02 | 1 | CAP-02 | T-03-02 | Placeholder | unit | `cargo test --lib capture::display_capture` | ❌ W0 | ⬜ pending |
-| 03-03-01 | 03 | 2 | CAP-03 | T-03-03 | Placeholder | unit | `cargo test --lib capture::minimized_capture` | ❌ W0 | ⬜ pending |
-| 03-04-01 | 04 | 2 | CAP-04 | T-03-04 | Placeholder | unit | `cargo test --lib capture::frame_monitor` | ❌ W0 | ⬜ pending |
-| 03-05-01 | 05 | 3 | CAP-05 | T-03-05 | Placeholder | unit | `cargo test --lib capture::preview` | ❌ W0 | ⬜ pending |
+| 03-01-01 | 01 | 1 | CAP-01, CAP-05 | T-03-01, T-03-02, T-03-SC | Checked `RowPitch`/`checked_mul` staging copy, capacity-1 `PreviewSlot` overwrite, zero new crates | unit | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib capture::preview` | ❌ W0 | ⬜ pending |
+| 03-01-02 | 01 | 1 | CAP-01 | T-03-01, T-03-02 | Zero-lock `FrameArrived`, `ContentSize > 0` guard, OS-guarded `IsBorderRequired`/`IsCursorCaptureEnabled`, deterministic `Close()` | unit | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib capture::window_capture` | ❌ W0 | ⬜ pending |
+| 03-01-03 | 01 | 1 | CAP-01, CAP-05 | T-03-02 | UI-safe capture module exports without exposing `windows` types | unit | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib capture` | ❌ W0 | ⬜ pending |
+| 03-02-01 | 02 | 2 | CAP-02 | T-03-04 | Respects `DXGI_ERROR_ACCESS_LOST` / `DXGI_ERROR_UNSUPPORTED` without bypass; WGC monitor fallback | unit | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib capture::display_capture` | ❌ W0 | ⬜ pending |
+| 03-02-02 | 02 | 2 | CAP-03 | T-03-03 | `IsHungAppWindow` + `SendMessageTimeoutW(150ms)` + isolated disposable `PrintWindow(PW_RENDERFULLCONTENT)` 500ms timeout (0 `BitBlt`) | unit | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib capture::minimized_capture` | ❌ W0 | ⬜ pending |
+| 03-02-03 | 02 | 2 | CAP-04 | T-03-03, T-03-04 | QPC freshness (1.5s probe, 2.5s `Frozen`), strided FNV-1a hash, black-frame luma, 6-state mapping | unit | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib capture` | ❌ W0 | ⬜ pending |
+| 03-03-01 | 03 | 3 | CAP-01..CAP-05 | T-03-05, T-03-SC | Coordinator MTA isolation, auto-preview on select, `SetPreviewEnabled` toggle, `RestoreMinimizedWindow` | unit | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib app` | ✅ existing | ⬜ pending |
+| 03-03-02 | 03 | 3 | CAP-05 | T-03-05 | Zero `windows` imports in `src/ui/*`; single `TextureHandle::set` reuse on Dashboard & Capture Sources | unit+lint | `C:\Users\Admin\.cargo\bin\cargo.exe test --all-targets && C:\Users\Admin\.cargo\bin\cargo.exe clippy --all-targets -- -D warnings` | ✅ existing | ⬜ pending |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
