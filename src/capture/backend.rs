@@ -38,6 +38,15 @@ impl CaptureStopHandle {
         }
     }
 
+    /// Creates an already-stopped `CaptureStopHandle` when a worker thread could not be spawned.
+    pub fn stopped(stop_requested: Arc<AtomicBool>) -> Self {
+        stop_requested.store(true, Ordering::Release);
+        Self {
+            stop_requested,
+            worker: None,
+        }
+    }
+
     /// Returns a clone of the atomic stop flag for the worker loop.
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.stop_requested)

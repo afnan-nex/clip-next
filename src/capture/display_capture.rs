@@ -106,8 +106,9 @@ impl DxgiDisplayCapture {
     ) -> Self {
         let stop_requested = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop_requested);
+        let status_tx_err = status_tx.clone();
 
-        let worker = thread::Builder::new()
+        let stop_handle = match thread::Builder::new()
             .name("ur-dxgi-display".to_string())
             .spawn(move || {
                 if let Err(err) = run_display_capture_loop(
@@ -127,12 +128,18 @@ impl DxgiDisplayCapture {
                         let _ = tx.try_send(status);
                     }
                 }
-            })
-            .expect("failed to spawn DXGI display capture thread");
+            }) {
+            Ok(worker) => CaptureStopHandle::new(stop_requested, worker),
+            Err(err) => {
+                tracing::error!(?target, ?err, "Failed to spawn DXGI display capture thread");
+                if let Some(tx) = &status_tx_err {
+                    let _ = tx.try_send(CaptureStatus::Interrupted);
+                }
+                CaptureStopHandle::stopped(stop_requested)
+            }
+        };
 
-        Self {
-            stop_handle: CaptureStopHandle::new(stop_requested, worker),
-        }
+        Self { stop_handle }
     }
 }
 

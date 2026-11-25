@@ -84,8 +84,9 @@ impl WgcWindowCapture {
     ) -> Self {
         let stop_requested = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop_requested);
+        let status_tx_err = status_tx.clone();
 
-        let worker = thread::Builder::new()
+        let stop_handle = match thread::Builder::new()
             .name(format!("ur-wgc-win-{}", window_id.0))
             .spawn(move || {
                 if let Err(err) = run_wgc_window_loop(
@@ -106,12 +107,22 @@ impl WgcWindowCapture {
                         let _ = tx.try_send(mapped);
                     }
                 }
-            })
-            .expect("failed to spawn WGC window capture thread");
+            }) {
+            Ok(worker) => CaptureStopHandle::new(stop_requested, worker),
+            Err(err) => {
+                tracing::error!(
+                    hwnd = window_id.0,
+                    ?err,
+                    "Failed to spawn WGC window capture thread"
+                );
+                if let Some(tx) = &status_tx_err {
+                    let _ = tx.try_send(CaptureStatus::Interrupted);
+                }
+                CaptureStopHandle::stopped(stop_requested)
+            }
+        };
 
-        Self {
-            stop_handle: CaptureStopHandle::new(stop_requested, worker),
-        }
+        Self { stop_handle }
     }
 }
 

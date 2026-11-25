@@ -67,8 +67,10 @@ impl CaptureManagerHandle {
     ) -> Self {
         let stop_requested = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop_requested);
+        let snapshot_err = Arc::clone(&snapshot);
+        let ui_ctx_err = Arc::clone(&ui_ctx_slot);
 
-        let worker = thread::Builder::new()
+        let stop_handle = match thread::Builder::new()
             .name("ur-capture-manager".to_string())
             .spawn(move || {
                 run_capture_manager_loop(
@@ -79,12 +81,21 @@ impl CaptureManagerHandle {
                     &snapshot,
                     &ui_ctx_slot,
                 );
-            })
-            .expect("failed to spawn capture manager thread");
+            }) {
+            Ok(worker) => CaptureStopHandle::new(stop_requested, worker),
+            Err(err) => {
+                tracing::error!(?err, "Failed to spawn capture manager thread");
+                if let Ok(mut guard) = snapshot_err.write() {
+                    guard.capture_status = CaptureStatus::Interrupted;
+                }
+                if let Some(ctx) = ui_ctx_err.get() {
+                    ctx.request_repaint();
+                }
+                CaptureStopHandle::stopped(stop_requested)
+            }
+        };
 
-        Self {
-            stop_handle: CaptureStopHandle::new(stop_requested, worker),
-        }
+        Self { stop_handle }
     }
 
     /// Deterministically stops the active capture session and joins its worker thread.
