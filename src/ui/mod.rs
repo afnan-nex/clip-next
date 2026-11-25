@@ -1,5 +1,7 @@
 pub mod audio;
+pub mod compression;
 pub mod dashboard;
+pub mod history;
 pub mod recording;
 pub mod settings;
 pub mod sources;
@@ -105,14 +107,10 @@ pub fn render_active_view(
             actions.extend(recording::render(ui, snapshot, settings));
         }
         NavView::Compression => {
-            ui.heading("Compression");
-            ui.separator();
-            ui.label("Target-file-size two-pass FFmpeg compression is scheduled for Phase 6.");
+            actions.extend(compression::render(ui, snapshot, settings));
         }
         NavView::RecordingHistory => {
-            ui.heading("Recording History");
-            ui.separator();
-            ui.label("Recording metadata history and shell actions are scheduled for Phases 6–7.");
+            actions.extend(history::render(ui, snapshot));
         }
     });
 
