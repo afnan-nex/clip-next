@@ -418,7 +418,8 @@ async fn run_coordinator_loop(
     cancel_token: CancellationToken,
 ) {
     let mut current_settings = initial_settings;
-    let history_store = JsonHistoryStore::new(paths.history_json());
+    let history_store: Arc<dyn HistoryStore> =
+        Arc::new(JsonHistoryStore::new(paths.history_json()));
     let mut active_capture: Option<CaptureManagerHandle> = None;
     let mut active_recording: Option<RecordingSessionHandle> = None;
     let mut active_compression: Option<CompressionJobHandle> = None;
@@ -1021,7 +1022,7 @@ async fn poll_active_recording(
     active_capture: &mut Option<CaptureManagerHandle>,
     audio_manager: &mut AudioCaptureManager,
     current_settings: &AppSettings,
-    history_store: &dyn HistoryStore,
+    history_store: &Arc<dyn HistoryStore>,
     snapshot: &Arc<RwLock<AppSnapshot>>,
     ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
 ) {
@@ -1045,7 +1046,8 @@ async fn poll_active_recording(
                 &final_status,
                 current_settings,
                 snapshot,
-            );
+            )
+            .await;
         }
         audio_manager.detach_recording_streams();
         audio_manager.apply_settings(&current_settings.audio);
@@ -1069,7 +1071,7 @@ async fn stop_recording_session(
     active_capture: &mut Option<CaptureManagerHandle>,
     audio_manager: &mut AudioCaptureManager,
     current_settings: &AppSettings,
-    history_store: &dyn HistoryStore,
+    history_store: &Arc<dyn HistoryStore>,
     snapshot: &Arc<RwLock<AppSnapshot>>,
     ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
 ) {
@@ -1090,7 +1092,8 @@ async fn stop_recording_session(
             &final_status,
             current_settings,
             snapshot,
-        );
+        )
+        .await;
         run_disk_validation(
             &current_settings.recording.output_directory,
             snapshot,
@@ -1109,8 +1112,8 @@ async fn stop_recording_session(
     notify_ui(ui_ctx_slot);
 }
 
-fn record_completed_recording_history(
-    history_store: &dyn HistoryStore,
+async fn record_completed_recording_history(
+    history_store: &Arc<dyn HistoryStore>,
     status: &RecordingSessionStatus,
     current_settings: &AppSettings,
     snapshot: &Arc<RwLock<AppSnapshot>>,
@@ -1161,12 +1164,24 @@ fn record_completed_recording_history(
         ..HistoryEntry::default()
     };
 
-    if let Err(err) = history_store.append(entry) {
-        tracing::warn!(
-            path = %output_path.display(),
-            error = %err,
-            "Failed to append completed recording to history.json"
-        );
+    let store = Arc::clone(history_store);
+    let path_for_log = output_path.clone();
+    match tokio::task::spawn_blocking(move || store.append(entry)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(
+                path = %path_for_log.display(),
+                error = %err,
+                "Failed to append completed recording to history.json"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %path_for_log.display(),
+                error = %err,
+                "History append task panicked"
+            );
+        }
     }
 }
 
@@ -1427,7 +1442,7 @@ fn handle_start_compression(
 
 async fn poll_active_compression(
     active_compression: &mut Option<CompressionJobHandle>,
-    history_store: &dyn HistoryStore,
+    history_store: &Arc<dyn HistoryStore>,
     snapshot: &Arc<RwLock<AppSnapshot>>,
     ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
 ) {
@@ -1446,18 +1461,38 @@ async fn poll_active_compression(
         if let Some(done_job) = active_compression.take() {
             match done_job.wait().await {
                 Ok(result) => {
-                    if let Err(err) = history_store.mark_compressed(
-                        &result.input_path,
-                        result.output_path.clone(),
-                        result.actual_bytes,
-                        result.reduction_percent,
-                    ) {
-                        tracing::warn!(
-                            input = %result.input_path.display(),
-                            output = %result.output_path.display(),
-                            error = %err,
-                            "Failed to link compressed output in history.json"
-                        );
+                    let store = Arc::clone(history_store);
+                    let input_path = result.input_path.clone();
+                    let output_path = result.output_path.clone();
+                    let actual_bytes = result.actual_bytes;
+                    let reduction_percent = result.reduction_percent;
+                    match tokio::task::spawn_blocking(move || {
+                        store.mark_compressed(
+                            &input_path,
+                            output_path,
+                            actual_bytes,
+                            reduction_percent,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                input = %result.input_path.display(),
+                                output = %result.output_path.display(),
+                                error = %err,
+                                "Failed to link compressed output in history.json"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                input = %result.input_path.display(),
+                                output = %result.output_path.display(),
+                                error = %err,
+                                "History mark_compressed task panicked"
+                            );
+                        }
                     }
                     if let Ok(mut guard) = snapshot.write() {
                         guard.compression.job_state = CompressionJobState::Completed;
