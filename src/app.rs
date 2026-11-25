@@ -1375,19 +1375,27 @@ fn handle_start_compression(
         return;
     }
 
-    if let Ok(disk_status) =
-        compression::preflight_output_disk(&req.output_dir, plan.estimated_output_bytes)
-    {
-        let blocked = !disk_status.writable || !disk_status.sufficient;
-        let msg = disk_status.message.clone();
-        if let Ok(mut guard) = snapshot.write() {
-            guard.compression.output_disk_status = Some(disk_status);
+    match compression::preflight_output_disk(&req.output_dir, plan.estimated_output_bytes) {
+        Ok(disk_status) => {
+            let blocked = !disk_status.writable || !disk_status.sufficient;
+            let msg = disk_status.message.clone();
+            if let Ok(mut guard) = snapshot.write() {
+                guard.compression.output_disk_status = Some(disk_status);
+                if blocked {
+                    guard.compression.job_state = CompressionJobState::Failed;
+                    guard.compression.error_message = Some(msg);
+                }
+            }
             if blocked {
-                guard.compression.job_state = CompressionJobState::Failed;
-                guard.compression.error_message = Some(msg);
+                notify_ui(ui_ctx_slot);
+                return;
             }
         }
-        if blocked {
+        Err(err) => {
+            if let Ok(mut guard) = snapshot.write() {
+                guard.compression.job_state = CompressionJobState::Failed;
+                guard.compression.error_message = Some(err.to_string());
+            }
             notify_ui(ui_ctx_slot);
             return;
         }
