@@ -1,4 +1,5 @@
 pub mod bitrate;
+pub mod presets;
 pub mod probe;
 
 use std::path::PathBuf;
@@ -7,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use bitrate::{calculate_bitrate_plan, container_overhead_fraction, preflight_output_disk};
+pub use presets::{
+    CompressionPasses, build_compression_passes, is_hardware_encoder, resolve_video_encoder,
+    software_fallback_encoder, validate_container_codecs,
+};
 pub use probe::{probe_media, validate_media_input_path};
 
 /// Errors produced by media inspection, bitrate planning, and compression execution.
