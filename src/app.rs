@@ -22,6 +22,7 @@ pub struct UniversalRecorderApp {
     cmd_tx: Sender<CoordinatorCommand>,
     snapshot: Arc<RwLock<AppSnapshot>>,
     settings: AppSettings,
+    pending_save: Option<Box<AppSettings>>,
     cancel_token: CancellationToken,
     worker_handle: Option<JoinHandle<()>>,
 }
@@ -96,6 +97,7 @@ impl UniversalRecorderApp {
             cmd_tx,
             snapshot,
             settings,
+            pending_save: None,
             cancel_token,
             worker_handle: Some(worker_handle),
         })
@@ -114,25 +116,63 @@ impl UniversalRecorderApp {
     }
 
     /// Process UI-emitted `UiAction`s without blocking the STA UI thread.
-    fn handle_actions(&mut self, actions: Vec<UiAction>) {
+    fn handle_actions(&mut self, actions: Vec<UiAction>, ctx: &egui::Context) {
         for action in actions {
-            match &action {
+            match action {
                 UiAction::SelectView(view) => {
                     if let Ok(mut guard) = self.snapshot.write() {
-                        guard.current_view = *view;
+                        guard.current_view = view;
+                    }
+                    let cmd = Self::translate_action(UiAction::SelectView(view));
+                    if self.cmd_tx.try_send(cmd).is_err() {
+                        tracing::warn!("Coordinator command channel full or disconnected; dropping SelectView");
                     }
                 }
                 UiAction::ReprobeFfmpeg => {
                     if let Ok(mut guard) = self.snapshot.write() {
                         guard.probe_in_flight = true;
                     }
+                    let cmd = Self::translate_action(UiAction::ReprobeFfmpeg);
+                    if self.cmd_tx.try_send(cmd).is_err() {
+                        tracing::warn!("Coordinator command channel full or disconnected; dropping ReprobeFfmpeg");
+                    }
                 }
-                UiAction::ValidateOutputDir(_) | UiAction::SaveSettings(_) => {}
+                UiAction::ValidateOutputDir(dir) => {
+                    let cmd = Self::translate_action(UiAction::ValidateOutputDir(dir));
+                    if self.cmd_tx.try_send(cmd).is_err() {
+                        tracing::warn!("Coordinator command channel full or disconnected; dropping ValidateOutputDir");
+                    }
+                }
+                UiAction::SaveSettings(settings) => {
+                    // Coalesce rapid settings edits so the latest value is never lost.
+                    self.pending_save = Some(settings);
+                }
             }
+        }
 
-            let cmd = Self::translate_action(action);
-            if self.cmd_tx.try_send(cmd).is_err() {
-                tracing::warn!("Coordinator command channel full or disconnected; dropping UI action");
+        self.flush_pending_save(ctx);
+    }
+
+    /// Attempt to send any coalesced `SaveSettings` command, retaining it if the channel is full.
+    fn flush_pending_save(&mut self, ctx: &egui::Context) {
+        let Some(settings) = self.pending_save.take() else {
+            return;
+        };
+
+        match self
+            .cmd_tx
+            .try_send(CoordinatorCommand::SaveSettings(settings))
+        {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(
+                CoordinatorCommand::SaveSettings(unsent),
+            )) => {
+                self.pending_save = Some(unsent);
+                ctx.request_repaint();
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                tracing::warn!("Coordinator command channel closed; dropping pending SaveSettings");
             }
         }
     }
@@ -148,10 +188,12 @@ impl UniversalRecorderApp {
 
 impl eframe::App for UniversalRecorderApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.flush_pending_save(&ctx);
+
         let snapshot = self.snapshot_clone();
         let mut current_view = snapshot.current_view;
 
-        let ctx = ui.ctx().clone();
         let mut actions = ui::render_sidebar(ui, &mut current_view);
         actions.extend(ui::render_active_view(
             ui,
@@ -161,7 +203,7 @@ impl eframe::App for UniversalRecorderApp {
         ));
 
         if !actions.is_empty() {
-            self.handle_actions(actions);
+            self.handle_actions(actions, &ctx);
         }
     }
 }

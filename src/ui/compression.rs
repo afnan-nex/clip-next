@@ -60,13 +60,15 @@ pub fn render(
 
                     ui.label("Target file size:");
                     ui.horizontal(|ui| {
-                        let prev_size = settings.compression.target_size;
-                        ui.add(
+                        let size_resp = ui.add(
                             egui::DragValue::new(&mut settings.compression.target_size)
                                 .range(1..=100_000)
                                 .speed(1.0),
                         );
-                        if settings.compression.target_size != prev_size {
+                        if size_resp.drag_stopped()
+                            || size_resp.lost_focus()
+                            || (size_resp.changed() && !size_resp.dragged())
+                        {
                             changed = true;
                         }
 
