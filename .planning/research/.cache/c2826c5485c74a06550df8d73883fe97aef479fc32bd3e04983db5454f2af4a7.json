@@ -1,0 +1,1 @@
+{"content":"Verified against local FFmpeg 9.0.2: libx264/libx265/libvpx-vp9/libaom-av1 support 2-pass stats files (-pass 1/-pass 2), whereas h264_nvenc uses -multipass fullres, h264_qsv uses -look_ahead, and h264_amf uses -rc/-preanalysis.","source":"web","provider":"websearch","confidence":"HIGH","fetched_at":"2026-11-25T10:02:33.244Z","ttl":86400000,"kind":"web"}

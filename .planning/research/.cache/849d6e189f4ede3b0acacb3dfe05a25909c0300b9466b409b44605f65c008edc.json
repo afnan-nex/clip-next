@@ -1,0 +1,1 @@
+{"content":"eframe/egui decouples background threads via non-blocking try_recv() channels, ctx.request_repaint() wakeups, and TextureHandle::set() updates over ColorImage rather than calling load_texture every frame.","source":"web","provider":"websearch","confidence":"HIGH","fetched_at":"2026-11-25T10:02:32.955Z","ttl":86400000,"kind":"docs"}

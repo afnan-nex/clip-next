@@ -1,0 +1,1 @@
+{"content":"WASAPI IAudioCaptureClient::GetBuffer yields 100ns QPC timestamps matching WGC SystemRelativeTime; AUDCLNT_BUFFERFLAGS_SILENT requires injecting deterministic zero frames rather than dropping packets to prevent A/V drift.","source":"web","provider":"websearch","confidence":"MEDIUM","fetched_at":"2026-11-25T10:02:33.146Z","ttl":86400000,"kind":"web"}
