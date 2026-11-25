@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use eframe::egui;
 
 use crate::capture::{PreviewSlot, describe_status};
+use crate::compression::CompressionRequest;
 use crate::storage::AppSettings;
 use crate::utils::{
     AppSnapshot, AudioMeterLevel, AudioStreamHealth, CaptureStatus, EncoderStatus, NavView,
@@ -38,6 +39,10 @@ pub enum UiAction {
     StopRecording,
     RetrySoftwareRecording,
     DismissRecordingNotice,
+    InspectMedia(PathBuf),
+    StartCompression(CompressionRequest),
+    CancelCompression,
+    ClearCompressionResult,
 }
 
 /// UI-thread state for Capture Sources filtering, auto-refresh, and bounded icon texture caching.

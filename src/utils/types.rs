@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::compression::{CompressionRequest, CompressionResult, MediaProbeSummary};
 pub use crate::recorder::state::{QualityPreset, RecordingState, RecordingTelemetry};
 
 /// Cross-thread safe window identifier wrapping a Win32 `HWND` (`isize` instead of `*mut c_void`).
@@ -350,6 +351,46 @@ pub struct AudioTelemetrySnapshot {
     pub warning: Option<String>,
 }
 
+/// Lifecycle state of the background media inspection / compression job (`CMP-01`..`CMP-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum CompressionJobState {
+    #[default]
+    Idle,
+    Probing,
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+impl CompressionJobState {
+    /// Human-readable status label for UI badges.
+    pub fn label(&self) -> &'static str {
+        match self {
+            CompressionJobState::Idle => "Idle",
+            CompressionJobState::Probing => "Probing...",
+            CompressionJobState::Running => "Compressing...",
+            CompressionJobState::Completed => "Completed",
+            CompressionJobState::Cancelled => "Cancelled",
+            CompressionJobState::Failed => "Failed",
+        }
+    }
+}
+
+/// Snapshot of active media probe, compression progress, and final verification (`CMP-01`..`CMP-04`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CompressionSnapshot {
+    pub selected_input: Option<PathBuf>,
+    pub probe: Option<MediaProbeSummary>,
+    pub probe_error: Option<String>,
+    pub job_state: CompressionJobState,
+    pub progress_fraction: f32,
+    pub pass_label: String,
+    pub last_result: Option<CompressionResult>,
+    pub error_message: Option<String>,
+    pub output_disk_status: Option<DiskCheckStatus>,
+}
+
 /// Immutable state snapshot published from background coordinator to the UI thread.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSnapshot {
@@ -383,10 +424,11 @@ pub struct AppSnapshot {
     pub playback_devices: Vec<AudioDeviceInfo>,
     pub mic_devices: Vec<AudioDeviceInfo>,
     pub audio_telemetry: AudioTelemetrySnapshot,
+    pub compression: CompressionSnapshot,
 }
 
 /// Commands dispatched from the UI thread to the background coordinator.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
     ReprobeFfmpeg,
     ValidateOutputDir(PathBuf),
@@ -402,6 +444,10 @@ pub enum UiCommand {
     StopRecording,
     RetrySoftwareRecording,
     DismissRecordingNotice,
+    InspectMedia(PathBuf),
+    StartCompression(CompressionRequest),
+    CancelCompression,
+    ClearCompressionResult,
     Shutdown,
 }
 
@@ -445,6 +491,8 @@ mod tests {
         assert_send_sync::<AudioMeterLevel>();
         assert_send_sync::<AudioStreamHealth>();
         assert_send_sync::<AudioTelemetrySnapshot>();
+        assert_send_sync::<CompressionJobState>();
+        assert_send_sync::<CompressionSnapshot>();
     }
 
     #[test]

@@ -80,6 +80,7 @@ impl UniversalRecorderApp {
             playback_devices: Vec::new(),
             mic_devices: Vec::new(),
             audio_telemetry: crate::utils::AudioTelemetrySnapshot::default(),
+            compression: crate::utils::CompressionSnapshot::default(),
         }
     }
 
@@ -192,6 +193,18 @@ impl UniversalRecorderApp {
             UiAction::DismissRecordingNotice => {
                 Some(CoordinatorCommand::Ui(UiCommand::DismissRecordingNotice))
             }
+            UiAction::InspectMedia(path) => {
+                Some(CoordinatorCommand::Ui(UiCommand::InspectMedia(path)))
+            }
+            UiAction::StartCompression(req) => {
+                Some(CoordinatorCommand::Ui(UiCommand::StartCompression(req)))
+            }
+            UiAction::CancelCompression => {
+                Some(CoordinatorCommand::Ui(UiCommand::CancelCompression))
+            }
+            UiAction::ClearCompressionResult => {
+                Some(CoordinatorCommand::Ui(UiCommand::ClearCompressionResult))
+            }
             UiAction::SelectView(_) => None,
         }
     }
@@ -281,12 +294,16 @@ impl UniversalRecorderApp {
                 | UiAction::ResumeRecording
                 | UiAction::StopRecording
                 | UiAction::RetrySoftwareRecording
-                | UiAction::DismissRecordingNotice => {
+                | UiAction::DismissRecordingNotice
+                | UiAction::InspectMedia(_)
+                | UiAction::StartCompression(_)
+                | UiAction::CancelCompression
+                | UiAction::ClearCompressionResult => {
                     if let Some(cmd) = Self::translate_action(action)
                         && self.cmd_tx.try_send(cmd).is_err()
                     {
                         tracing::warn!(
-                            "Coordinator command channel full or disconnected; dropping recording action"
+                            "Coordinator command channel full or disconnected; dropping recording/compression action"
                         );
                     }
                 }
@@ -611,6 +628,12 @@ async fn run_coordinator_loop(
                 }
                 notify_ui(&ui_ctx_slot);
             }
+            CoordinatorCommand::Ui(
+                UiCommand::InspectMedia(_)
+                | UiCommand::StartCompression(_)
+                | UiCommand::CancelCompression
+                | UiCommand::ClearCompressionResult,
+            ) => {}
             CoordinatorCommand::Ui(UiCommand::StartRecording) => {
                 start_recording_session(
                     false,
