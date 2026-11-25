@@ -1,4 +1,5 @@
 pub mod app;
+pub mod capture;
 pub mod encoder;
 pub mod storage;
 pub mod ui;

@@ -6,6 +6,87 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WindowId(pub isize);
 
+/// Screen-space bounding rectangle in physical/logical coordinates without Win32 `RECT` types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SourceRect {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Extracted application icon pixel buffer in unmultiplied RGBA32 byte order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IconBitmap {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Honest static compatibility badge for a window source before live Phase 3 capture probing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WindowCompatibility {
+    Ready,
+    MinimizedExperimental,
+    ElevatedUipi,
+}
+
+impl WindowCompatibility {
+    /// Human-readable compatibility badge label.
+    pub fn label(&self) -> &'static str {
+        match self {
+            WindowCompatibility::Ready => "Ready",
+            WindowCompatibility::MinimizedExperimental => "Minimized (Experimental)",
+            WindowCompatibility::ElevatedUipi => "Elevated (UIPI)",
+        }
+    }
+}
+
+/// POD metadata for an enumerated Win32/UWP application window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSourceInfo {
+    pub id: WindowId,
+    pub title: String,
+    pub process_name: String,
+    pub exe_path: Option<String>,
+    pub pid: u32,
+    pub bounds: SourceRect,
+    pub is_minimized: bool,
+    pub is_visible: bool,
+    pub is_tool_or_hidden: bool,
+    pub is_elevated: bool,
+    pub compatibility: WindowCompatibility,
+    pub icon: Option<IconBitmap>,
+    pub icon_key: u64,
+    pub z_order: usize,
+}
+
+/// Target identifier for a display capture source (`EntireDesktop` or a specific `HMONITOR` handle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DisplayTarget {
+    EntireDesktop,
+    Monitor(isize),
+}
+
+/// POD metadata for an enumerated display or virtual desktop target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplaySourceInfo {
+    pub target: DisplayTarget,
+    pub name: String,
+    pub device_name: String,
+    pub bounds: SourceRect,
+    pub dpi: u32,
+    pub scale_percent: u32,
+    pub is_primary: bool,
+}
+
+/// Currently selected capture source (either a window or a display).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SelectedSource {
+    Window(WindowSourceInfo),
+    Display(DisplaySourceInfo),
+}
+
 /// Primary navigation views in the left sidebar (D-04).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum NavView {
@@ -113,6 +194,12 @@ pub struct AppSnapshot {
     pub discovery: Option<DiscoveryReport>,
     pub probe_in_flight: bool,
     pub status_banner: Option<String>,
+    pub windows: Vec<WindowSourceInfo>,
+    pub displays: Vec<DisplaySourceInfo>,
+    pub selected_source: Option<SelectedSource>,
+    pub selected_window_missing: bool,
+    pub enumeration_in_flight: bool,
+    pub last_enumerated_at: Option<String>,
 }
 
 /// Commands dispatched from the UI thread to the background coordinator.
@@ -121,6 +208,8 @@ pub enum UiCommand {
     ReprobeFfmpeg,
     ValidateOutputDir(PathBuf),
     SelectView(NavView),
+    RefreshSources,
+    SelectSource(SelectedSource),
     Shutdown,
 }
 

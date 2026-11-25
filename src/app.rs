@@ -45,6 +45,12 @@ impl UniversalRecorderApp {
             discovery: None,
             probe_in_flight: true,
             status_banner: Some("Validating output directory and probing bundled FFmpeg...".to_string()),
+            windows: Vec::new(),
+            displays: Vec::new(),
+            selected_source: None,
+            selected_window_missing: false,
+            enumeration_in_flight: false,
+            last_enumerated_at: None,
         }
     }
 
@@ -277,6 +283,10 @@ async fn run_coordinator_loop(
             }
             CoordinatorCommand::Ui(UiCommand::SelectView(_)) => {
                 // Navigation state is owned solely by the UI thread.
+            }
+            CoordinatorCommand::Ui(UiCommand::RefreshSources)
+            | CoordinatorCommand::Ui(UiCommand::SelectSource(_)) => {
+                // Wired in Phase 2 Plan 03.
             }
             CoordinatorCommand::Ui(UiCommand::ValidateOutputDir(dir)) => {
                 run_disk_validation(&dir, &snapshot, &ui_ctx_slot);

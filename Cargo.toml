@@ -23,11 +23,17 @@ egui_extras = "0.37.0"
 # Official Microsoft Win32 / COM / WinRT API bindings
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Performance",
+    "Win32_System_Threading",
     "Win32_System_WinRT",
+    "Win32_UI_HiDpi",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 # Async subprocess orchestration & structured cancellation
