@@ -420,44 +420,63 @@ pub fn render(
                         ui.label("Target resolution:");
                         ui.vertical(|ui| {
                             let prev_res = settings.recording.resolution.clone();
+                            let buf_id = ui.make_persistent_id("recording_custom_res_buf");
+                            let custom_mode_id =
+                                ui.make_persistent_id("recording_custom_res_mode");
                             let is_preset_res = RESOLUTION_OPTIONS
                                 .iter()
                                 .any(|(id, _)| *id == settings.recording.resolution);
-                            let current_res_label = RESOLUTION_OPTIONS
-                                .iter()
-                                .find(|(id, _)| *id == settings.recording.resolution)
-                                .map(|(_, label)| (*label).to_owned())
-                                .unwrap_or_else(|| {
-                                    format!("Custom ({})", settings.recording.resolution)
-                                });
+                            let mut custom_mode = ui
+                                .data(|d| d.get_temp::<bool>(custom_mode_id))
+                                .unwrap_or(!is_preset_res);
+                            let current_res_label = if custom_mode {
+                                format!("Custom ({})", settings.recording.resolution)
+                            } else {
+                                RESOLUTION_OPTIONS
+                                    .iter()
+                                    .find(|(id, _)| *id == settings.recording.resolution)
+                                    .map(|(_, label)| (*label).to_owned())
+                                    .unwrap_or_else(|| {
+                                        format!("Custom ({})", settings.recording.resolution)
+                                    })
+                            };
 
                             egui::ComboBox::from_id_salt("recording_resolution_combo")
                                 .selected_text(current_res_label)
                                 .show_ui(ui, |ui| {
                                     for (id, label) in RESOLUTION_OPTIONS {
-                                        ui.selectable_value(
-                                            &mut settings.recording.resolution,
-                                            id.to_owned(),
-                                            label,
-                                        );
+                                        if ui
+                                            .selectable_label(
+                                                !custom_mode && settings.recording.resolution == *id,
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            settings.recording.resolution = id.to_owned();
+                                            custom_mode = false;
+                                            ui.data_mut(|d| {
+                                                d.insert_temp(custom_mode_id, false);
+                                                d.remove::<String>(buf_id);
+                                            });
+                                        }
                                     }
-                                    if ui
-                                        .selectable_label(!is_preset_res, "Custom (WxH)")
-                                        .clicked()
-                                        && is_preset_res
-                                    {
-                                        settings.recording.resolution = "1600x900".to_owned();
+                                    if ui.selectable_label(custom_mode, "Custom (WxH)").clicked() {
+                                        custom_mode = true;
+                                        if is_preset_res {
+                                            settings.recording.resolution = "1600x900".to_owned();
+                                        }
+                                        let seed = settings.recording.resolution.clone();
+                                        ui.data_mut(|d| {
+                                            d.insert_temp(custom_mode_id, true);
+                                            d.insert_temp(buf_id, seed);
+                                        });
                                     }
                                 });
                             if settings.recording.resolution != prev_res {
                                 changed = true;
                             }
 
-                            if !RESOLUTION_OPTIONS
-                                .iter()
-                                .any(|(id, _)| *id == settings.recording.resolution)
-                            {
-                                let buf_id = ui.make_persistent_id("recording_custom_res_buf");
+                            if custom_mode {
                                 let mut buf = ui.data_mut(|d| {
                                     d.get_temp::<String>(buf_id).unwrap_or_else(|| {
                                         settings.recording.resolution.clone()
@@ -471,14 +490,23 @@ pub fn render(
                                             .hint_text("1600x900"),
                                     );
                                     if resp.changed() {
-                                        if let Some((w, h)) = parse_custom_wxh(&buf) {
-                                            let normalized = format!("{w}x{h}");
-                                            if settings.recording.resolution != normalized {
-                                                settings.recording.resolution = normalized;
-                                                changed = true;
-                                            }
-                                        }
                                         ui.data_mut(|d| d.insert_temp(buf_id, buf.clone()));
+                                    }
+                                    let commit_requested = resp.lost_focus()
+                                        || ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    if (resp.changed() || commit_requested)
+                                        && let Some((w, h)) = parse_custom_wxh(&buf)
+                                    {
+                                        let normalized = format!("{w}x{h}");
+                                        if (commit_requested
+                                            || !RESOLUTION_OPTIONS
+                                                .iter()
+                                                .any(|(id, _)| *id == normalized))
+                                            && settings.recording.resolution != normalized
+                                        {
+                                            settings.recording.resolution = normalized;
+                                            changed = true;
+                                        }
                                     }
                                     if parse_custom_wxh(&buf).is_none() {
                                         ui.colored_label(warn_color, "Enter WxH (e.g. 1600x900)");
