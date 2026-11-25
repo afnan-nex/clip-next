@@ -402,6 +402,20 @@ fn query_window_cloaked(hwnd: HWND) -> u32 {
 }
 
 fn query_window_bounds(hwnd: HWND, is_minimized: bool) -> SourceRect {
+    if is_minimized {
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `placement.length` is initialized to `size_of::<WINDOWPLACEMENT>()`.
+        if unsafe { GetWindowPlacement(hwnd, &mut placement) }.is_ok() {
+            let normal = rect_to_source_rect(placement.rcNormalPosition);
+            if normal.width > 0 && normal.height > 0 {
+                return normal;
+            }
+        }
+    }
+
     let mut ext_rect = RECT::default();
     // SAFETY: `ext_rect` is a valid `RECT` output buffer of size `size_of::<RECT>()`.
     let ext_ok = unsafe {
@@ -418,20 +432,6 @@ fn query_window_bounds(hwnd: HWND, is_minimized: bool) -> SourceRect {
         let bounds = rect_to_source_rect(ext_rect);
         if bounds.width > 0 && bounds.height > 0 {
             return bounds;
-        }
-    }
-
-    if is_minimized {
-        let mut placement = WINDOWPLACEMENT {
-            length: size_of::<WINDOWPLACEMENT>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: `placement.length` is initialized to `size_of::<WINDOWPLACEMENT>()`.
-        if unsafe { GetWindowPlacement(hwnd, &mut placement) }.is_ok() {
-            let normal = rect_to_source_rect(placement.rcNormalPosition);
-            if normal.width > 0 && normal.height > 0 {
-                return normal;
-            }
         }
     }
 
