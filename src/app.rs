@@ -13,15 +13,19 @@ use crate::audio::devices::{
 };
 use crate::capture::enumeration::EnumerationResult;
 use crate::capture::{CaptureManagerHandle, PreviewSlot};
+use crate::compression::{self, CompressionError, CompressionJobConfig, CompressionJobHandle};
 use crate::encoder::discovery;
 use crate::recorder::{
     AudioCodec, RecordingSessionConfig, RecordingSessionHandle, RecordingSessionStatus,
 };
-use crate::storage::{self, AppPaths, AppSettings, DEFAULT_MIN_FREE_BYTES};
+use crate::storage::{
+    self, AppPaths, AppSettings, DEFAULT_MIN_FREE_BYTES, HistoryCompressionState, HistoryEntry,
+    HistoryStore, JsonHistoryStore,
+};
 use crate::ui::{self, PreviewPresenter, SourcesUiState, UiAction};
 use crate::utils::{
-    AppSnapshot, CaptureMetrics, CaptureStatus, ComMtaGuard, EncoderStatus, NavView,
-    RecordingState, RecordingTelemetry, SelectedSource, UiCommand,
+    AppSnapshot, CaptureMetrics, CaptureStatus, ComMtaGuard, CompressionJobState, EncoderStatus,
+    NavView, RecordingState, RecordingTelemetry, SelectedSource, UiCommand,
 };
 
 /// Internal coordinator commands sent from the STA UI thread to the MTA Tokio worker.
@@ -411,11 +415,15 @@ async fn run_coordinator_loop(
     cancel_token: CancellationToken,
 ) {
     let mut current_settings = initial_settings;
+    let history_store = JsonHistoryStore::new(paths.history_json());
     let mut active_capture: Option<CaptureManagerHandle> = None;
     let mut active_recording: Option<RecordingSessionHandle> = None;
+    let mut active_compression: Option<CompressionJobHandle> = None;
     let mut audio_manager = AudioCaptureManager::new(&current_settings.audio);
     let mut telemetry_tick = tokio::time::interval(Duration::from_millis(200));
     telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut compression_tick = tokio::time::interval(Duration::from_millis(100));
+    compression_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut audio_telemetry_tick = tokio::time::interval(Duration::from_millis(16));
     audio_telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -476,6 +484,16 @@ async fn run_coordinator_loop(
                     &mut active_capture,
                     &mut audio_manager,
                     &current_settings,
+                    &history_store,
+                    &snapshot,
+                    &ui_ctx_slot,
+                ).await;
+                continue;
+            }
+            _ = compression_tick.tick(), if active_compression.is_some() => {
+                poll_active_compression(
+                    &mut active_compression,
+                    &history_store,
                     &snapshot,
                     &ui_ctx_slot,
                 ).await;
@@ -628,12 +646,57 @@ async fn run_coordinator_loop(
                 }
                 notify_ui(&ui_ctx_slot);
             }
-            CoordinatorCommand::Ui(
-                UiCommand::InspectMedia(_)
-                | UiCommand::StartCompression(_)
-                | UiCommand::CancelCompression
-                | UiCommand::ClearCompressionResult,
-            ) => {}
+            CoordinatorCommand::Ui(UiCommand::InspectMedia(path)) => {
+                handle_inspect_media(
+                    &paths,
+                    path,
+                    &current_settings,
+                    active_compression.is_some(),
+                    &snapshot,
+                    &ui_ctx_slot,
+                    &cancel_token,
+                )
+                .await;
+            }
+            CoordinatorCommand::Ui(UiCommand::StartCompression(req)) => {
+                handle_start_compression(
+                    &paths,
+                    req,
+                    &current_settings,
+                    &mut active_compression,
+                    &snapshot,
+                    &ui_ctx_slot,
+                    &cancel_token,
+                );
+            }
+            CoordinatorCommand::Ui(UiCommand::CancelCompression) => {
+                if let Some(job) = active_compression.as_ref() {
+                    job.cancel();
+                    if let Ok(mut guard) = snapshot.write() {
+                        guard.compression.pass_label = "Cancelling...".to_owned();
+                    }
+                    notify_ui(&ui_ctx_slot);
+                }
+            }
+            CoordinatorCommand::Ui(UiCommand::ClearCompressionResult) => {
+                if active_compression.is_none()
+                    && let Ok(mut guard) = snapshot.write()
+                {
+                    guard.compression.last_result = None;
+                    guard.compression.error_message = None;
+                    guard.compression.progress_fraction = 0.0;
+                    guard.compression.pass_label.clear();
+                    if matches!(
+                        guard.compression.job_state,
+                        CompressionJobState::Completed
+                            | CompressionJobState::Cancelled
+                            | CompressionJobState::Failed
+                    ) {
+                        guard.compression.job_state = CompressionJobState::Idle;
+                    }
+                }
+                notify_ui(&ui_ctx_slot);
+            }
             CoordinatorCommand::Ui(UiCommand::StartRecording) => {
                 start_recording_session(
                     false,
@@ -692,6 +755,7 @@ async fn run_coordinator_loop(
                     &mut active_capture,
                     &mut audio_manager,
                     &current_settings,
+                    &history_store,
                     &snapshot,
                     &ui_ctx_slot,
                 )
@@ -754,11 +818,17 @@ async fn run_coordinator_loop(
         }
     }
 
+    if let Some(job) = active_compression.take() {
+        job.cancel();
+        let _ = job.wait().await;
+    }
+
     stop_recording_session(
         &mut active_recording,
         &mut active_capture,
         &mut audio_manager,
         &current_settings,
+        &history_store,
         &snapshot,
         &ui_ctx_slot,
     )
@@ -934,6 +1004,7 @@ async fn poll_active_recording(
     active_capture: &mut Option<CaptureManagerHandle>,
     audio_manager: &mut AudioCaptureManager,
     current_settings: &AppSettings,
+    history_store: &dyn HistoryStore,
     snapshot: &Arc<RwLock<AppSnapshot>>,
     ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
 ) {
@@ -952,6 +1023,12 @@ async fn poll_active_recording(
         if let Some(mut done_session) = active_recording.take() {
             let final_status = done_session.stop().await;
             apply_recording_status(snapshot, &final_status);
+            record_completed_recording_history(
+                history_store,
+                &final_status,
+                current_settings,
+                snapshot,
+            );
         }
         audio_manager.detach_recording_streams();
         audio_manager.apply_settings(&current_settings.audio);
@@ -975,6 +1052,7 @@ async fn stop_recording_session(
     active_capture: &mut Option<CaptureManagerHandle>,
     audio_manager: &mut AudioCaptureManager,
     current_settings: &AppSettings,
+    history_store: &dyn HistoryStore,
     snapshot: &Arc<RwLock<AppSnapshot>>,
     ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
 ) {
@@ -990,6 +1068,12 @@ async fn stop_recording_session(
 
         let final_status = session.stop().await;
         apply_recording_status(snapshot, &final_status);
+        record_completed_recording_history(
+            history_store,
+            &final_status,
+            current_settings,
+            snapshot,
+        );
         run_disk_validation(
             &current_settings.recording.output_directory,
             snapshot,
@@ -1006,6 +1090,323 @@ async fn stop_recording_session(
         handle.stop();
     }
     notify_ui(ui_ctx_slot);
+}
+
+fn record_completed_recording_history(
+    history_store: &dyn HistoryStore,
+    status: &RecordingSessionStatus,
+    current_settings: &AppSettings,
+    snapshot: &Arc<RwLock<AppSnapshot>>,
+) {
+    if status.telemetry.state != RecordingState::Completed {
+        return;
+    }
+    let Some(output_path) = status.telemetry.output_path.as_ref() else {
+        return;
+    };
+
+    let (width, height) = match snapshot.read() {
+        Ok(guard) => (
+            guard.capture_metrics.source_width,
+            guard.capture_metrics.source_height,
+        ),
+        Err(_) => (0, 0),
+    };
+
+    let file_size_bytes = if status.telemetry.bytes_written > 0 {
+        status.telemetry.bytes_written
+    } else {
+        std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0)
+    };
+
+    let filename = output_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let entry = HistoryEntry {
+        filename,
+        file_path: output_path.clone(),
+        recorded_at_utc: chrono::Utc::now().to_rfc3339(),
+        duration_ms: status.telemetry.elapsed_ms,
+        width,
+        height,
+        fps: status.telemetry.encoded_fps,
+        file_size_bytes,
+        audio_mode: current_settings.audio.effective_output_mode().label().to_owned(),
+        format: current_settings.recording.format.clone(),
+        encoder: status
+            .telemetry
+            .active_encoder
+            .clone()
+            .unwrap_or_else(|| current_settings.recording.video_codec.clone()),
+        compression: HistoryCompressionState::NotCompressed,
+        ..HistoryEntry::default()
+    };
+
+    if let Err(err) = history_store.append(entry) {
+        tracing::warn!(
+            path = %output_path.display(),
+            error = %err,
+            "Failed to append completed recording to history.json"
+        );
+    }
+}
+
+async fn handle_inspect_media(
+    paths: &AppPaths,
+    path: std::path::PathBuf,
+    current_settings: &AppSettings,
+    compression_active: bool,
+    snapshot: &Arc<RwLock<AppSnapshot>>,
+    ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
+    cancel_token: &CancellationToken,
+) {
+    if compression_active {
+        if let Ok(mut guard) = snapshot.write() {
+            guard.compression.probe_error = Some(
+                "Cannot inspect a new file while a compression job is actively running.".to_owned(),
+            );
+        }
+        notify_ui(ui_ctx_slot);
+        return;
+    }
+
+    if let Ok(mut guard) = snapshot.write() {
+        guard.compression.selected_input = Some(path.clone());
+        guard.compression.probe = None;
+        guard.compression.probe_error = None;
+        guard.compression.job_state = CompressionJobState::Probing;
+        guard.compression.progress_fraction = 0.0;
+        guard.compression.pass_label = "Probing media...".to_owned();
+        guard.compression.last_result = None;
+        guard.compression.error_message = None;
+    }
+    notify_ui(ui_ctx_slot);
+
+    match compression::probe_media(paths.ffprobe_exe(), &path, cancel_token).await {
+        Ok(summary) => {
+            let output_dir = if !current_settings.recording.output_directory.as_os_str().is_empty() {
+                current_settings.recording.output_directory.clone()
+            } else {
+                path.parent()
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(|| paths.recordings_dir().to_path_buf())
+            };
+            let disk_status =
+                compression::preflight_output_disk(&output_dir, summary.size_bytes.max(1024 * 1024))
+                    .ok();
+            if let Ok(mut guard) = snapshot.write() {
+                guard.compression.probe = Some(summary);
+                guard.compression.probe_error = None;
+                guard.compression.job_state = CompressionJobState::Idle;
+                guard.compression.pass_label.clear();
+                guard.compression.output_disk_status = disk_status;
+            }
+        }
+        Err(err) => {
+            tracing::warn!(path = %path.display(), error = %err, "FFprobe media inspection failed");
+            if let Ok(mut guard) = snapshot.write() {
+                guard.compression.probe = None;
+                guard.compression.probe_error = Some(err.to_string());
+                guard.compression.job_state = CompressionJobState::Failed;
+                guard.compression.pass_label.clear();
+            }
+        }
+    }
+    notify_ui(ui_ctx_slot);
+}
+
+fn handle_start_compression(
+    paths: &AppPaths,
+    req: compression::CompressionRequest,
+    current_settings: &AppSettings,
+    active_compression: &mut Option<CompressionJobHandle>,
+    snapshot: &Arc<RwLock<AppSnapshot>>,
+    ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
+    cancel_token: &CancellationToken,
+) {
+    if active_compression.is_some() {
+        tracing::warn!("StartCompression ignored: compression job already active");
+        return;
+    }
+
+    if let Err(err) = compression::validate_media_input_path(&req.input_path) {
+        if let Ok(mut guard) = snapshot.write() {
+            guard.compression.job_state = CompressionJobState::Failed;
+            guard.compression.error_message = Some(err.to_string());
+        }
+        notify_ui(ui_ctx_slot);
+        return;
+    }
+
+    let (probe, discovery) = match snapshot.read() {
+        Ok(guard) => (guard.compression.probe.clone(), guard.discovery.clone()),
+        Err(_) => (None, None),
+    };
+
+    let Some(probe) = probe else {
+        if let Ok(mut guard) = snapshot.write() {
+            guard.compression.job_state = CompressionJobState::Failed;
+            guard.compression.error_message =
+                Some("Please inspect a valid video file before starting compression.".to_owned());
+        }
+        notify_ui(ui_ctx_slot);
+        return;
+    };
+
+    if probe.path != req.input_path {
+        if let Ok(mut guard) = snapshot.write() {
+            guard.compression.job_state = CompressionJobState::Failed;
+            guard.compression.error_message =
+                Some("Selected input path does not match the inspected media summary.".to_owned());
+        }
+        notify_ui(ui_ctx_slot);
+        return;
+    }
+
+    let plan = match compression::calculate_bitrate_plan(
+        &probe,
+        &req,
+        current_settings.compression.safety_margin_percent,
+    ) {
+        Ok(plan) => plan,
+        Err(err) => {
+            if let Ok(mut guard) = snapshot.write() {
+                guard.compression.job_state = CompressionJobState::Failed;
+                guard.compression.error_message = Some(err.to_string());
+            }
+            notify_ui(ui_ctx_slot);
+            return;
+        }
+    };
+
+    if !plan.is_feasible {
+        if let Ok(mut guard) = snapshot.write() {
+            guard.compression.job_state = CompressionJobState::Failed;
+            guard.compression.error_message = Some(
+                plan.warnings
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "Target compression parameters are not feasible.".to_owned()),
+            );
+        }
+        notify_ui(ui_ctx_slot);
+        return;
+    }
+
+    if let Ok(disk_status) =
+        compression::preflight_output_disk(&req.output_dir, plan.estimated_output_bytes)
+    {
+        let blocked = !disk_status.writable || !disk_status.sufficient;
+        let msg = disk_status.message.clone();
+        if let Ok(mut guard) = snapshot.write() {
+            guard.compression.output_disk_status = Some(disk_status);
+            if blocked {
+                guard.compression.job_state = CompressionJobState::Failed;
+                guard.compression.error_message = Some(msg);
+            }
+        }
+        if blocked {
+            notify_ui(ui_ctx_slot);
+            return;
+        }
+    }
+
+    let config = CompressionJobConfig {
+        ffmpeg_path: paths.ffmpeg_exe().to_path_buf(),
+        temp_dir: paths.temp_dir().to_path_buf(),
+        request: req,
+        probe,
+        bitrate_plan: plan,
+        prefer_hardware: current_settings.advanced.hardware_encoding != "software",
+        discovery,
+        safety_margin_percent: current_settings.compression.safety_margin_percent,
+    };
+
+    let handle = compression::start_compression_job(config, cancel_token.child_token());
+    *active_compression = Some(handle);
+
+    if let Ok(mut guard) = snapshot.write() {
+        guard.compression.job_state = CompressionJobState::Running;
+        guard.compression.progress_fraction = 0.0;
+        guard.compression.pass_label = "Starting...".to_owned();
+        guard.compression.last_result = None;
+        guard.compression.error_message = None;
+    }
+    notify_ui(ui_ctx_slot);
+}
+
+async fn poll_active_compression(
+    active_compression: &mut Option<CompressionJobHandle>,
+    history_store: &dyn HistoryStore,
+    snapshot: &Arc<RwLock<AppSnapshot>>,
+    ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
+) {
+    let Some(job) = active_compression.as_ref() else {
+        return;
+    };
+
+    let progress = job.progress();
+    let finished = job.is_finished();
+    if let Ok(mut guard) = snapshot.write() {
+        guard.compression.progress_fraction = progress.fraction;
+        guard.compression.pass_label = progress.stage_label;
+    }
+
+    if finished {
+        if let Some(done_job) = active_compression.take() {
+            match done_job.wait().await {
+                Ok(result) => {
+                    if let Err(err) = history_store.mark_compressed(
+                        &result.input_path,
+                        result.output_path.clone(),
+                        result.actual_bytes,
+                        result.reduction_percent,
+                    ) {
+                        tracing::warn!(
+                            input = %result.input_path.display(),
+                            output = %result.output_path.display(),
+                            error = %err,
+                            "Failed to link compressed output in history.json"
+                        );
+                    }
+                    if let Ok(mut guard) = snapshot.write() {
+                        guard.compression.job_state = CompressionJobState::Completed;
+                        guard.compression.progress_fraction = 1.0;
+                        guard.compression.pass_label = "Completed".to_owned();
+                        guard.compression.last_result = Some(result);
+                        guard.compression.error_message = None;
+                    }
+                }
+                Err(CompressionError::Cancelled) => {
+                    if let Ok(mut guard) = snapshot.write() {
+                        guard.compression.job_state = CompressionJobState::Cancelled;
+                        guard.compression.pass_label = "Cancelled".to_owned();
+                        guard.compression.error_message = None;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Compression job failed");
+                    if let Ok(mut guard) = snapshot.write() {
+                        guard.compression.job_state = CompressionJobState::Failed;
+                        guard.compression.pass_label = "Failed".to_owned();
+                        guard.compression.error_message = Some(err.to_string());
+                    }
+                }
+            }
+        }
+        run_disk_validation(
+            &snapshot
+                .read()
+                .map(|g| g.recordings_dir.clone())
+                .unwrap_or_default(),
+            snapshot,
+            ui_ctx_slot,
+        );
+    } else {
+        notify_ui(ui_ctx_slot);
+    }
 }
 
 fn run_disk_validation(
