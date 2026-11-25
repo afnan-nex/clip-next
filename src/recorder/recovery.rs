@@ -1,3 +1,4 @@
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,6 +9,7 @@ use tokio::process::Command;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_UNIQUE_PATH_ATTEMPTS: u32 = 10_000;
 
 static NEXT_PART_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -43,12 +45,12 @@ pub fn allocate_unique_recording_paths_with_stem(
 ) -> std::io::Result<RecordingFilePaths> {
     std::fs::create_dir_all(output_dir)?;
     let clean_ext = ext.trim_start_matches('.');
-    let final_path = next_available_path(output_dir, stem, clean_ext);
+    let final_path = next_available_path(output_dir, stem, clean_ext)?;
 
     let pid = std::process::id();
     let seq = NEXT_PART_SEQ.fetch_add(1, Ordering::Relaxed);
     let part_stem = format!(".{stem}.{pid}_{seq}.part");
-    let part_path = next_available_path(output_dir, &part_stem, clean_ext);
+    let part_path = next_available_path(output_dir, &part_stem, clean_ext)?;
 
     Ok(RecordingFilePaths {
         part_path,
@@ -56,24 +58,27 @@ pub fn allocate_unique_recording_paths_with_stem(
     })
 }
 
-fn next_available_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+fn next_available_path(dir: &Path, stem: &str, ext: &str) -> std::io::Result<PathBuf> {
     let candidate = dir.join(format!("{stem}.{ext}"));
     if !candidate.exists() {
-        return candidate;
+        return Ok(candidate);
     }
 
-    let mut suffix = 2u32;
-    loop {
+    for suffix in 2..=MAX_UNIQUE_PATH_ATTEMPTS {
         let numbered = dir.join(format!("{stem}_{suffix}.{ext}"));
         if !numbered.exists() {
-            return numbered;
+            return Ok(numbered);
         }
-        suffix = suffix.saturating_add(1);
     }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("Exceeded {MAX_UNIQUE_PATH_ATTEMPTS} unique filename attempts for {stem}.{ext}"),
+    ))
 }
 
-/// Atomically rename `part_path` to `final_path`, allocating a fresh `_N` suffix if
-/// `final_path` was created concurrently so existing recordings are never overwritten (`T-04-04`).
+/// Atomically move `part_path` to `final_path` without ever overwriting an existing file,
+/// allocating a fresh `_N` suffix if `final_path` was created concurrently (`T-04-04`).
 pub fn finalize_atomic_rename(part_path: &Path, final_path: &Path) -> std::io::Result<PathBuf> {
     let parent = final_path
         .parent()
@@ -88,14 +93,56 @@ pub fn finalize_atomic_rename(part_path: &Path, final_path: &Path) -> std::io::R
         .and_then(|s| s.to_str())
         .unwrap_or("Recording");
 
-    let target = if final_path.exists() {
-        next_available_path(parent, stem, ext)
-    } else {
-        final_path.to_path_buf()
-    };
+    for attempt in 1..=MAX_UNIQUE_PATH_ATTEMPTS {
+        let target = if attempt == 1 {
+            final_path.to_path_buf()
+        } else {
+            parent.join(format!("{stem}_{attempt}.{ext}"))
+        };
 
-    std::fs::rename(part_path, &target)?;
-    Ok(target)
+        match std::fs::hard_link(part_path, &target) {
+            Ok(()) => {
+                if let Err(err) = std::fs::remove_file(part_path) {
+                    tracing::warn!(
+                        partial = %part_path.display(),
+                        final_path = %target.display(),
+                        error = %err,
+                        "Finalized hard link succeeded, but removing .part file failed"
+                    );
+                }
+                return Ok(target);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::CrossesDevices
+                ) =>
+            {
+                match OpenOptions::new().write(true).create_new(true).open(&target) {
+                    Ok(file) => {
+                        drop(file);
+                        if let Err(copy_err) = std::fs::copy(part_path, &target) {
+                            let _ = std::fs::remove_file(&target);
+                            return Err(copy_err);
+                        }
+                        let _ = std::fs::remove_file(part_path);
+                        return Ok(target);
+                    }
+                    Err(open_err) if open_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        continue;
+                    }
+                    Err(open_err) => return Err(open_err),
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("Exceeded {MAX_UNIQUE_PATH_ATTEMPTS} unique filename attempts for {stem}.{ext}"),
+    ))
 }
 
 /// Attempt MKV/fragmented-MP4 remux recovery (`ffmpeg -err_detect ignore_err -i <part> -c copy <out>`).
@@ -131,7 +178,14 @@ pub async fn recover_partial_recording(
     let stem = Local::now()
         .format("Recording_%Y-%m-%d_%H-%M-%S_recovered")
         .to_string();
-    let recovered_path = next_available_path(output_dir, &stem, clean_ext);
+    let recovered_path = match next_available_path(output_dir, &stem, clean_ext) {
+        Ok(path) => path,
+        Err(err) => {
+            let msg = format!("Failed to allocate unique recovery filename: {err}");
+            tracing::error!(partial = %part_path.display(), error = %msg, "Crash recovery aborted");
+            return RecoveryOutcome::PreservedPartial(part_path.to_path_buf(), msg);
+        }
+    };
 
     let child = match Command::new(ffmpeg_exe)
         .args([
