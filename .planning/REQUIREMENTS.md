@@ -99,46 +99,46 @@ Which phases cover which requirements. Updated during roadmap creation.
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| FND-01 | Pending | Pending |
-| FND-02 | Pending | Pending |
-| FND-03 | Pending | Pending |
-| FND-04 | Pending | Pending |
-| FND-05 | Pending | Pending |
-| SRC-01 | Pending | Pending |
-| SRC-02 | Pending | Pending |
-| SRC-03 | Pending | Pending |
-| CAP-01 | Pending | Pending |
-| CAP-02 | Pending | Pending |
-| CAP-03 | Pending | Pending |
-| CAP-04 | Pending | Pending |
-| CAP-05 | Pending | Pending |
-| CAP-06 | Pending | Pending |
-| AUD-01 | Pending | Pending |
-| AUD-02 | Pending | Pending |
-| AUD-03 | Pending | Pending |
-| AUD-04 | Pending | Pending |
-| AUD-05 | Pending | Pending |
-| AUD-06 | Pending | Pending |
-| REC-01 | Pending | Pending |
-| REC-02 | Pending | Pending |
-| REC-03 | Pending | Pending |
-| REC-04 | Pending | Pending |
-| REC-05 | Pending | Pending |
-| CMP-01 | Pending | Pending |
-| CMP-02 | Pending | Pending |
-| CMP-03 | Pending | Pending |
-| CMP-04 | Pending | Pending |
-| HIS-01 | Pending | Pending |
-| HIS-02 | Pending | Pending |
-| UI-01 | Pending | Pending |
-| UI-02 | Pending | Pending |
-| UI-03 | Pending | Pending |
+| FND-01 | Phase 1 | Pending |
+| FND-02 | Phase 1 | Pending |
+| FND-03 | Phase 1 | Pending |
+| FND-04 | Phase 1 | Pending |
+| FND-05 | Phase 8 | Pending |
+| SRC-01 | Phase 2 | Pending |
+| SRC-02 | Phase 2 | Pending |
+| SRC-03 | Phase 2 | Pending |
+| CAP-01 | Phase 3 | Pending |
+| CAP-02 | Phase 3 | Pending |
+| CAP-03 | Phase 3 | Pending |
+| CAP-04 | Phase 3 | Pending |
+| CAP-05 | Phase 3 | Pending |
+| CAP-06 | Phase 4 | Pending |
+| AUD-01 | Phase 5 | Pending |
+| AUD-02 | Phase 5 | Pending |
+| AUD-03 | Phase 5 | Pending |
+| AUD-04 | Phase 5 | Pending |
+| AUD-05 | Phase 5 | Pending |
+| AUD-06 | Phase 5 | Pending |
+| REC-01 | Phase 4 | Pending |
+| REC-02 | Phase 4 | Pending |
+| REC-03 | Phase 4 | Pending |
+| REC-04 | Phase 4 | Pending |
+| REC-05 | Phase 8 | Pending |
+| CMP-01 | Phase 6 | Pending |
+| CMP-02 | Phase 6 | Pending |
+| CMP-03 | Phase 6 | Pending |
+| CMP-04 | Phase 6 | Pending |
+| HIS-01 | Phase 6 | Pending |
+| HIS-02 | Phase 7 | Pending |
+| UI-01 | Phase 7 | Pending |
+| UI-02 | Phase 7 | Pending |
+| UI-03 | Phase 7 | Pending |
 
 **Coverage:**
 - v1 requirements: 34 total
-- Mapped to phases: 0
-- Unmapped: 34 ⚠️
+- Mapped to phases: 34
+- Unmapped: 0 ✓
 
 ---
 *Requirements defined: 2026-11-25*
-*Last updated: 2026-11-25 after initialization*
+*Last updated: 2026-11-25 after roadmap creation*
