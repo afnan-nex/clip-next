@@ -165,36 +165,28 @@ fn run_capture_manager_loop(
                 {
                     frame_published = preview_slot.publish(preview);
                 }
+
+                if maybe_probe_minimized(
+                    &source,
+                    is_minimized,
+                    &clock,
+                    &mut monitor,
+                    preview_slot,
+                ) {
+                    frame_published = true;
+                }
             }
             Err(RecvTimeoutError::Timeout) => {
                 let now_hns = clock.now_hns();
                 monitor.on_idle_tick(now_hns, is_minimized);
 
-                if let SelectedSource::Window(win) = &source
-                    && monitor.should_probe_minimized(now_hns, is_minimized)
-                {
-                    let outcome = probe_minimized_window(win.id);
-                    let probe_now_hns = clock.now_hns();
-                    let status_after = monitor.on_minimized_probe_result(&outcome, probe_now_hns);
-
-                    if status_after != CaptureStatus::Frozen
-                        && preview_slot.is_enabled()
-                        && let MinimizedProbeOutcome::Frame {
-                            width,
-                            height,
-                            bgra,
-                        } = outcome
-                        && let Some(preview) = downscale_bgra_to_rgba(
-                            &bgra,
-                            width,
-                            height,
-                            PREVIEW_MAX_WIDTH,
-                            PREVIEW_MAX_HEIGHT,
-                        )
-                    {
-                        frame_published = preview_slot.publish(preview);
-                    }
-                }
+                frame_published = maybe_probe_minimized(
+                    &source,
+                    is_minimized,
+                    &clock,
+                    &mut monitor,
+                    preview_slot,
+                );
             }
             Err(RecvTimeoutError::Disconnected) => {
                 while let Ok(status) = status_rx.try_recv() {
@@ -223,6 +215,42 @@ fn run_capture_manager_loop(
     }
 
     backend.stop();
+}
+
+fn maybe_probe_minimized(
+    source: &SelectedSource,
+    is_minimized: bool,
+    clock: &QpcClock,
+    monitor: &mut FrameFreshnessMonitor,
+    preview_slot: &PreviewSlot,
+) -> bool {
+    let now_hns = clock.now_hns();
+    if let SelectedSource::Window(win) = source
+        && monitor.should_probe_minimized(now_hns, is_minimized)
+    {
+        let outcome = probe_minimized_window(win.id);
+        let probe_now_hns = clock.now_hns();
+        let status_after = monitor.on_minimized_probe_result(&outcome, probe_now_hns);
+
+        if status_after != CaptureStatus::Frozen
+            && preview_slot.is_enabled()
+            && let MinimizedProbeOutcome::Frame {
+                width,
+                height,
+                bgra,
+            } = outcome
+            && let Some(preview) = downscale_bgra_to_rgba(
+                &bgra,
+                width,
+                height,
+                PREVIEW_MAX_WIDTH,
+                PREVIEW_MAX_HEIGHT,
+            )
+        {
+            return preview_slot.publish(preview);
+        }
+    }
+    false
 }
 
 fn push_capture_snapshot(
