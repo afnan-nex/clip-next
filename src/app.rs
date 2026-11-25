@@ -457,7 +457,7 @@ async fn run_coordinator_loop(
                 poll_active_recording(
                     &mut active_recording,
                     &mut active_capture,
-                    &audio_manager,
+                    &mut audio_manager,
                     &current_settings,
                     &snapshot,
                     &ui_ctx_slot,
@@ -667,17 +667,21 @@ async fn run_coordinator_loop(
                 stop_recording_session(
                     &mut active_recording,
                     &mut active_capture,
-                    &audio_manager,
+                    &mut audio_manager,
                     &current_settings,
                     &snapshot,
                     &ui_ctx_slot,
                 )
                 .await;
             }
-            CoordinatorCommand::SaveSettings(new_settings) => {
+            CoordinatorCommand::SaveSettings(mut new_settings) => {
+                new_settings.audio.clamp_validated();
                 current_settings = (*new_settings).clone();
-                current_settings.audio.clamp_validated();
-                audio_manager.apply_settings(&current_settings.audio);
+                if active_recording.is_some() {
+                    audio_manager.apply_live_controls(&current_settings.audio);
+                } else {
+                    audio_manager.apply_settings(&current_settings.audio);
+                }
                 preview_slot.set_enabled(current_settings.advanced.preview_enabled);
                 if let Ok(mut guard) = snapshot.write() {
                     guard.preview_enabled = current_settings.advanced.preview_enabled;
@@ -685,7 +689,7 @@ async fn run_coordinator_loop(
                 }
 
                 let settings_path = paths.config_dir().join("settings.json");
-                match storage::save_atomic(&settings_path, &new_settings) {
+                match storage::save_atomic(&settings_path, &current_settings) {
                     Ok(()) => {
                         tracing::info!("Saved settings.json atomically");
                         if let Ok(mut guard) = snapshot.write() {
@@ -702,7 +706,7 @@ async fn run_coordinator_loop(
                     }
                 }
                 run_disk_validation(
-                    &new_settings.recording.output_directory,
+                    &current_settings.recording.output_directory,
                     &snapshot,
                     &ui_ctx_slot,
                 );
@@ -713,7 +717,7 @@ async fn run_coordinator_loop(
     stop_recording_session(
         &mut active_recording,
         &mut active_capture,
-        &audio_manager,
+        &mut audio_manager,
         &current_settings,
         &snapshot,
         &ui_ctx_slot,
@@ -888,7 +892,7 @@ async fn start_recording_session(
 async fn poll_active_recording(
     active_recording: &mut Option<RecordingSessionHandle>,
     active_capture: &mut Option<CaptureManagerHandle>,
-    audio_manager: &AudioCaptureManager,
+    audio_manager: &mut AudioCaptureManager,
     current_settings: &AppSettings,
     snapshot: &Arc<RwLock<AppSnapshot>>,
     ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
@@ -910,6 +914,7 @@ async fn poll_active_recording(
             apply_recording_status(snapshot, &final_status);
         }
         audio_manager.detach_recording_streams();
+        audio_manager.apply_settings(&current_settings.audio);
         if !current_settings.advanced.preview_enabled
             && let Some(mut handle) = active_capture.take()
         {
@@ -928,7 +933,7 @@ async fn poll_active_recording(
 async fn stop_recording_session(
     active_recording: &mut Option<RecordingSessionHandle>,
     active_capture: &mut Option<CaptureManagerHandle>,
-    audio_manager: &AudioCaptureManager,
+    audio_manager: &mut AudioCaptureManager,
     current_settings: &AppSettings,
     snapshot: &Arc<RwLock<AppSnapshot>>,
     ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
@@ -953,6 +958,7 @@ async fn stop_recording_session(
     }
 
     audio_manager.detach_recording_streams();
+    audio_manager.apply_settings(&current_settings.audio);
 
     if !current_settings.advanced.preview_enabled
         && let Some(mut handle) = active_capture.take()

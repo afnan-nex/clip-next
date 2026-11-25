@@ -105,6 +105,17 @@ impl AudioCaptureManager {
         }
     }
 
+    /// Update only live-safe controls (mute and microphone gain) without respawning workers or
+    /// detaching active recording SPSC producers.
+    pub fn apply_live_controls(&self, settings: &AudioSettings) {
+        let mut sanitized = settings.clone();
+        sanitized.clamp_validated();
+        self.system_worker.set_muted(sanitized.system_audio_muted);
+        self.mic_worker.set_muted(sanitized.microphone_muted);
+        self.mic_worker
+            .set_gain_percent(sanitized.microphone_gain_percent);
+    }
+
     /// Non-blocking snapshot of live system & microphone health, warnings, and peak/RMS meters (`D-04`).
     pub fn telemetry_snapshot(&self) -> AudioTelemetrySnapshot {
         let sys_shared = self.system_worker.shared();
