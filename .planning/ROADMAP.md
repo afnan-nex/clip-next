@@ -14,7 +14,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 
 - [x] **Phase 1: Foundation, Storage, Logging & FFmpeg Discovery** - Establish the standalone Rust/`egui` workspace, STA/MTA isolation, atomic settings, diagnostic logs, disk guards, and 1-frame bundled FFmpeg/FFprobe capability probes. (completed 2026-11-25)
 - [x] **Phase 2: Window & Display Enumeration** - Enumerate running windows and displays off the UI thread with cloaked/UWP filtering, accurate bounds, elevation badges, and Capture Sources selection. (completed 2026-11-25)
-- [ ] **Phase 3: Capture Proof of Concept & Minimized-Window Freshness Validation** - Prove WGC window capture, DXGI display capture, timeout-sandboxed minimized probing, 6-state frozen/black-frame detection, and single-slot live preview.
+- [x] **Phase 3: Capture Proof of Concept & Minimized-Window Freshness Validation** - Prove WGC window capture, DXGI display capture, timeout-sandboxed minimized probing, 6-state frozen/black-frame detection, and single-slot live preview. (completed 2026-11-25)
 - [ ] **Phase 4: Video Recording Pipeline & Crash-Safe Muxing** - Wire capture into bounded queues, a QPC CFR pacer, overlapped video pipes, MP4/MKV presets with hardware fallback, and 9-state crash recovery.
 - [ ] **Phase 5: Independent WASAPI Audio & A/V Synchronization** - Add independent WASAPI loopback and microphone capture with meters, device-loss recovery, QPC silence synthesis, resampling, and all 5 audio modes.
 - [ ] **Phase 6: Target-Size Compression Engine & Recording History Metadata** - Implement FFprobe inspection, overhead-budgeted bitrate calculation, two-pass/multipass 4-mode compression into MP4/MKV/WebM, and persistent recording history metadata.
@@ -166,7 +166,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8
 |-------|----------------|--------|-----------|
 | 1. Foundation, Storage, Logging & FFmpeg Discovery | 7/7 | Complete    | 2026-11-25 |
 | 2. Window & Display Enumeration | 3/3 | Complete    | 2026-11-25 |
-| 3. Capture Proof of Concept & Minimized-Window Freshness Validation | 0/TBD | Not started | - |
+| 3. Capture Proof of Concept & Minimized-Window Freshness Validation | 3/3 | Complete    | 2026-11-25 |
 | 4. Video Recording Pipeline & Crash-Safe Muxing | 0/TBD | Not started | - |
 | 5. Independent WASAPI Audio & A/V Synchronization | 0/TBD | Not started | - |
 | 6. Target-Size Compression Engine & Recording History Metadata | 0/TBD | Not started | - |

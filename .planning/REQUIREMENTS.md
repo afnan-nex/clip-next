@@ -23,11 +23,11 @@ Requirements for initial production-ready Windows x64 release. Each maps to road
 
 ### Capture & Minimized-Window Validation
 
-- [ ] **CAP-01**: Application captures individual windows using Windows Graphics Capture (`CreateFreeThreaded`, `B8G8R8A8UIntNormalized`) with OS-guarded cursor/border options and clean resize/close handling
-- [ ] **CAP-02**: Application captures entire displays and individual monitors via adapter-matched DXGI Desktop Duplication with `DXGI_ERROR_ACCESS_LOST` recovery and WGC fallback
-- [ ] **CAP-03**: Application attempts minimized-window capture for supported windows via WGC and timeout-sandboxed `PrintWindow(PW_RENDERFULLCONTENT)` compatibility probes without blocking the capture manager or using `BitBlt` as a fake minimized solution
-- [ ] **CAP-04**: Application monitors incoming frame QPC timestamps and sampled pixel hashes/luma to detect frozen and black frames and accurately report the 6 capture statuses (`Available`, `Active`, `Limited`, `Frozen`, `Unsupported`, `Interrupted`)
-- [ ] **CAP-05**: Application displays a live source/recording preview using a non-blocking single-slot reused GPU texture with an option to disable preview for low-resource systems
+- [x] **CAP-01**: Application captures individual windows using Windows Graphics Capture (`CreateFreeThreaded`, `B8G8R8A8UIntNormalized`) with OS-guarded cursor/border options and clean resize/close handling
+- [x] **CAP-02**: Application captures entire displays and individual monitors via adapter-matched DXGI Desktop Duplication with `DXGI_ERROR_ACCESS_LOST` recovery and WGC fallback
+- [x] **CAP-03**: Application attempts minimized-window capture for supported windows via WGC and timeout-sandboxed `PrintWindow(PW_RENDERFULLCONTENT)` compatibility probes without blocking the capture manager or using `BitBlt` as a fake minimized solution
+- [x] **CAP-04**: Application monitors incoming frame QPC timestamps and sampled pixel hashes/luma to detect frozen and black frames and accurately report the 6 capture statuses (`Available`, `Active`, `Limited`, `Frozen`, `Unsupported`, `Interrupted`)
+- [x] **CAP-05**: Application displays a live source/recording preview using a non-blocking single-slot reused GPU texture with an option to disable preview for low-resource systems
 - [ ] **CAP-06**: User can configure capture FPS (15, 24, 30, 60, or custom), original or custom resolution with aspect-ratio-preserving scaling, and cursor visibility
 
 ### Audio Capture & Synchronization
@@ -107,11 +107,11 @@ Which phases cover which requirements. Updated during roadmap creation.
 | SRC-01 | Phase 2 | Complete |
 | SRC-02 | Phase 2 | Complete |
 | SRC-03 | Phase 2 | Complete |
-| CAP-01 | Phase 3 | Pending |
-| CAP-02 | Phase 3 | Pending |
-| CAP-03 | Phase 3 | Pending |
-| CAP-04 | Phase 3 | Pending |
-| CAP-05 | Phase 3 | Pending |
+| CAP-01 | Phase 3 | Complete |
+| CAP-02 | Phase 3 | Complete |
+| CAP-03 | Phase 3 | Complete |
+| CAP-04 | Phase 3 | Complete |
+| CAP-05 | Phase 3 | Complete |
 | CAP-06 | Phase 4 | Pending |
 | AUD-01 | Phase 5 | Pending |
 | AUD-02 | Phase 5 | Pending |
