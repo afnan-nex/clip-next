@@ -2,31 +2,39 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, EnumDisplayMonitors, GetDIBits, GetMonitorInfoW, GetObjectW, HBITMAP, HDC,
+    HGDIOBJ, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
 use windows::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
 };
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGetFileInfoW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW,
-    GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, MONITORINFOF_PRIMARY, WINDOWPLACEMENT,
-    WS_EX_TOOLWINDOW,
+    DestroyIcon, EnumChildWindows, EnumWindows, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE,
+    GetClassLongPtrW, GetClassNameW, GetIconInfo, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HICON,
+    ICON_BIG, ICON_SMALL, ICON_SMALL2, ICONINFO, IsIconic, IsWindowVisible, MONITORINFOF_PRIMARY,
+    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WINDOWPLACEMENT, WM_GETICON, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use crate::utils::{
-    DisplaySourceInfo, DisplayTarget, SourceRect, WindowCompatibility, WindowId, WindowSourceInfo,
+    DisplaySourceInfo, DisplayTarget, IconBitmap, SourceRect, WindowCompatibility, WindowId,
+    WindowSourceInfo,
 };
 
 /// RAII guard for Win32 kernel `HANDLE`s (process, token) ensuring `CloseHandle` on drop.
@@ -41,6 +49,106 @@ impl Drop for HandleGuard {
             }
         }
     }
+}
+
+/// RAII guard for a Win32 memory `HDC` ensuring `DeleteDC` on drop.
+struct DcGuard(HDC);
+
+impl Drop for DcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` was created by `CreateCompatibleDC` and is owned by this guard.
+            unsafe {
+                let _ = DeleteDC(self.0);
+            }
+        }
+    }
+}
+
+/// RAII guard for a Win32 `HBITMAP` ensuring `DeleteObject` on drop.
+struct BitmapGuard(HBITMAP);
+
+impl Drop for BitmapGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is a valid owned GDI bitmap handle from `GetIconInfo`.
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.0.0));
+            }
+        }
+    }
+}
+
+/// RAII guard for a Win32 `HICON` that calls `DestroyIcon` ONLY when `owned == true`.
+/// Borrowed icons from `WM_GETICON` or `GetClassLongPtrW` must never be destroyed.
+struct IconGuard {
+    handle: HICON,
+    owned: bool,
+}
+
+impl Drop for IconGuard {
+    fn drop(&mut self) {
+        if self.owned && !self.handle.is_invalid() {
+            // SAFETY: `self.handle` was allocated by `SHGetFileInfoW(SHGFI_ICON)` and is owned.
+            unsafe {
+                let _ = DestroyIcon(self.handle);
+            }
+        }
+    }
+}
+
+/// Validate icon dimensions (`1..=512`) and compute `width * height * 4` via checked arithmetic.
+pub fn checked_rgba_buffer_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 || width > 512 || height > 512 {
+        return None;
+    }
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+}
+
+/// Swizzle `[B, G, R, A]` pixel bytes in-place to `[R, G, B, A]`.
+/// Returns `true` if the buffer is non-empty and every pixel's alpha byte is `0`.
+pub fn bgra_to_rgba_in_place(bytes: &mut [u8]) -> bool {
+    let mut all_zero_alpha = !bytes.is_empty();
+    for px in bytes.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+        if px[3] != 0 {
+            all_zero_alpha = false;
+        }
+    }
+    all_zero_alpha
+}
+
+/// Compute a deterministic `u64` cache key for UI `egui::TextureHandle` icon caching.
+pub fn compute_icon_key(exe_path: Option<&str>, pid: u32, hwnd: isize) -> u64 {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+    let mut hash = FNV_OFFSET_BASIS;
+    match exe_path {
+        Some(path) if !path.is_empty() => {
+            hash ^= 1u64;
+            hash = hash.wrapping_mul(FNV_PRIME);
+            for b in path.as_bytes() {
+                hash ^= *b as u64;
+                hash = hash.wrapping_mul(FNV_PRIME);
+            }
+        }
+        _ => {
+            hash ^= 2u64;
+            hash = hash.wrapping_mul(FNV_PRIME);
+            for b in pid.to_le_bytes() {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(FNV_PRIME);
+            }
+            for b in hwnd.to_le_bytes() {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(FNV_PRIME);
+            }
+        }
+    }
+    hash
 }
 
 /// Classify whether a window's `DWMWA_CLOAKED` flags represent a hidden shell/virtual-desktop ghost.
@@ -454,6 +562,214 @@ fn query_process_info(pid: u32) -> (String, Option<String>, bool) {
     (process_name, exe_path, is_elevated)
 }
 
+fn acquire_window_icon(hwnd: HWND, exe_path: Option<&str>) -> Option<IconGuard> {
+    for icon_kind in [ICON_SMALL2, ICON_SMALL, ICON_BIG] {
+        let mut result: usize = 0;
+        // SAFETY: `SendMessageTimeoutW` with `SMTO_ABORTIFHUNG` and 100ms timeout avoids blocking on hung windows.
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                WPARAM(icon_kind as usize),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                100,
+                Some(&mut result),
+            )
+        };
+        if sent.0 != 0 && result != 0 {
+            return Some(IconGuard {
+                handle: HICON(result as *mut c_void),
+                owned: false,
+            });
+        }
+    }
+
+    for class_idx in [GCLP_HICONSM, GCLP_HICON] {
+        // SAFETY: `GetClassLongPtrW` returns a shared class-owned `HICON` (or `0` if none).
+        let class_icon = unsafe { GetClassLongPtrW(hwnd, class_idx) };
+        if class_icon != 0 {
+            return Some(IconGuard {
+                handle: HICON(class_icon as *mut c_void),
+                owned: false,
+            });
+        }
+    }
+
+    if let Some(path) = exe_path.filter(|p| !p.is_empty()) {
+        let mut wide: Vec<u16> = path.encode_utf16().collect();
+        wide.push(0);
+        let mut shfi = SHFILEINFOW::default();
+        // SAFETY: `wide` is NUL-terminated; `SHGFI_ICON | SHGFI_SMALLICON` allocates an owned `HICON`.
+        let ok = unsafe {
+            SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                FILE_ATTRIBUTE_NORMAL,
+                Some(&mut shfi),
+                size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_SMALLICON,
+            )
+        };
+        if ok != 0 && !shfi.hIcon.is_invalid() {
+            return Some(IconGuard {
+                handle: shfi.hIcon,
+                owned: true,
+            });
+        }
+    }
+
+    None
+}
+
+fn query_bitmap_dimensions(hbm: HBITMAP) -> Option<(u32, u32)> {
+    let mut bmp = BITMAP::default();
+    // SAFETY: `bmp` is sized to `size_of::<BITMAP>()`.
+    let bytes = unsafe {
+        GetObjectW(
+            HGDIOBJ(hbm.0),
+            size_of::<BITMAP>() as i32,
+            Some(&mut bmp as *mut BITMAP as *mut c_void),
+        )
+    };
+    if bytes <= 0 || bmp.bmWidth <= 0 || bmp.bmHeight == 0 {
+        return None;
+    }
+    Some((bmp.bmWidth as u32, bmp.bmHeight.unsigned_abs()))
+}
+
+fn read_top_down_bgra(
+    hdc: HDC,
+    hbm: HBITMAP,
+    width: u32,
+    height: u32,
+    out: &mut [u8],
+) -> bool {
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    // SAFETY: `out` has been sized via `checked_rgba_buffer_len(width, height)` for `width * height * 4` bytes.
+    let lines = unsafe {
+        GetDIBits(
+            hdc,
+            hbm,
+            0,
+            height,
+            Some(out.as_mut_ptr() as *mut c_void),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    lines != 0
+}
+
+fn hicon_to_rgba(hicon: HICON) -> Option<IconBitmap> {
+    if hicon.is_invalid() {
+        return None;
+    }
+
+    let mut icon_info = ICONINFO::default();
+    // SAFETY: `GetIconInfo` populates `hbmColor` and `hbmMask`, which we immediately wrap in `BitmapGuard`.
+    if unsafe { GetIconInfo(hicon, &mut icon_info) }.is_err() {
+        return None;
+    }
+    let color_guard = BitmapGuard(icon_info.hbmColor);
+    let mask_guard = BitmapGuard(icon_info.hbmMask);
+
+    // SAFETY: `CreateCompatibleDC(None)` creates a memory DC compatible with the screen.
+    let dc_raw = unsafe { CreateCompatibleDC(None) };
+    if dc_raw.is_invalid() {
+        return None;
+    }
+    let dc_guard = DcGuard(dc_raw);
+
+    let has_color = !color_guard.0.is_invalid();
+    let (width, height) = if has_color {
+        query_bitmap_dimensions(color_guard.0)?
+    } else if !mask_guard.0.is_invalid() {
+        let (w, h) = query_bitmap_dimensions(mask_guard.0)?;
+        (w, (h / 2).max(1))
+    } else {
+        return None;
+    };
+
+    let buf_len = checked_rgba_buffer_len(width, height)?;
+    let mut rgba = vec![0u8; buf_len];
+
+    if has_color {
+        if !read_top_down_bgra(dc_guard.0, color_guard.0, width, height, &mut rgba) {
+            return None;
+        }
+        let all_zero_alpha = bgra_to_rgba_in_place(&mut rgba);
+        if all_zero_alpha {
+            let mut mask_applied = false;
+            if !mask_guard.0.is_invalid() {
+                let mut mask_buf = vec![0u8; buf_len];
+                if read_top_down_bgra(dc_guard.0, mask_guard.0, width, height, &mut mask_buf) {
+                    for (px, mask_px) in rgba
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(mask_buf.as_chunks::<4>().0.iter())
+                    {
+                        px[3] = if mask_px[0] == 0 && mask_px[1] == 0 && mask_px[2] == 0 {
+                            255
+                        } else {
+                            0
+                        };
+                    }
+                    mask_applied = true;
+                }
+            }
+            if !mask_applied {
+                for px in rgba.as_chunks_mut::<4>().0 {
+                    px[3] = 255;
+                }
+            }
+        }
+    } else {
+        // Monochrome icon: `hbmMask` holds AND mask (top half) and XOR mask (bottom half).
+        let mut mask_buf = vec![0u8; buf_len];
+        if !read_top_down_bgra(dc_guard.0, mask_guard.0, width, height, &mut mask_buf) {
+            return None;
+        }
+        for (px, mask_px) in rgba
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(mask_buf.as_chunks::<4>().0.iter())
+        {
+            let is_transparent = mask_px[0] != 0;
+            if is_transparent {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+                px[3] = 0;
+            } else {
+                px[0] = 255;
+                px[1] = 255;
+                px[2] = 255;
+                px[3] = 255;
+            }
+        }
+    }
+
+    Some(IconBitmap {
+        width,
+        height,
+        rgba,
+    })
+}
+
 /// Enumerate top-level windows via `EnumWindows`, preserving deterministic Z-order indices.
 pub fn enumerate_windows() -> Vec<WindowSourceInfo> {
     // SAFETY: `GetCurrentProcessId` is always safe to call.
@@ -521,6 +837,9 @@ unsafe extern "system" fn window_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
     let (process_name, exe_path, is_elevated) = query_process_info(effective_pid);
     let compatibility = classify_compatibility(is_elevated, is_minimized);
+    let icon_key = compute_icon_key(exe_path.as_deref(), effective_pid, hwnd.0 as isize);
+    let icon = acquire_window_icon(hwnd, exe_path.as_deref())
+        .and_then(|guard| hicon_to_rgba(guard.handle));
 
     let z_order = ctx.windows.len();
     ctx.windows.push(WindowSourceInfo {
@@ -535,8 +854,8 @@ unsafe extern "system" fn window_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         is_tool_or_hidden,
         is_elevated,
         compatibility,
-        icon: None,
-        icon_key: effective_pid as u64,
+        icon,
+        icon_key,
         z_order,
     });
 
@@ -747,5 +1066,43 @@ mod tests {
             should_exclude_by_default(100, 200, valid_rect, true, false, false, "   "),
             Some(true)
         );
+    }
+
+    #[test]
+    fn bgra_to_rgba_in_place_swizzles_and_detects_zero_alpha() {
+        let mut pixels_with_alpha = vec![10u8, 20, 30, 255, 40, 50, 60, 128];
+        let all_zero = bgra_to_rgba_in_place(&mut pixels_with_alpha);
+        assert!(!all_zero);
+        assert_eq!(pixels_with_alpha, vec![30, 20, 10, 255, 60, 50, 40, 128]);
+
+        let mut pixels_zero_alpha = vec![10u8, 20, 30, 0, 40, 50, 60, 0];
+        let all_zero = bgra_to_rgba_in_place(&mut pixels_zero_alpha);
+        assert!(all_zero);
+        assert_eq!(pixels_zero_alpha, vec![30, 20, 10, 0, 60, 50, 40, 0]);
+    }
+
+    #[test]
+    fn checked_rgba_buffer_len_validates_bounds_and_overflow() {
+        assert_eq!(checked_rgba_buffer_len(0, 32), None);
+        assert_eq!(checked_rgba_buffer_len(32, 0), None);
+        assert_eq!(checked_rgba_buffer_len(513, 32), None);
+        assert_eq!(checked_rgba_buffer_len(32, 513), None);
+        assert_eq!(checked_rgba_buffer_len(u32::MAX, 2), None);
+        assert_eq!(checked_rgba_buffer_len(16, 16), Some(1024));
+        assert_eq!(checked_rgba_buffer_len(512, 512), Some(512 * 512 * 4));
+    }
+
+    #[test]
+    fn compute_icon_key_is_deterministic_and_distinct() {
+        let k1 = compute_icon_key(Some(r"C:\Windows\notepad.exe"), 1234, 0x1000);
+        let k2 = compute_icon_key(Some(r"C:\Windows\notepad.exe"), 5678, 0x2000);
+        let k3 = compute_icon_key(Some(r"C:\Windows\calc.exe"), 1234, 0x1000);
+        let k4 = compute_icon_key(None, 1234, 0x1000);
+        let k5 = compute_icon_key(None, 1234, 0x2000);
+
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_ne!(k1, k4);
+        assert_ne!(k4, k5);
     }
 }
