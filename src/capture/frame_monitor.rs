@@ -99,6 +99,7 @@ pub struct FrameFreshnessMonitor {
     last_probe_qpc_hns: Option<u64>,
     frame_timestamps: VecDeque<u64>,
     is_minimized: bool,
+    probe_blocked_until_restore: bool,
     status: CaptureStatus,
     restore_suggested: bool,
     active_backend: ActiveBackend,
@@ -123,6 +124,7 @@ impl FrameFreshnessMonitor {
             last_probe_qpc_hns: None,
             frame_timestamps: VecDeque::with_capacity(128),
             is_minimized: false,
+            probe_blocked_until_restore: false,
             status: CaptureStatus::Available,
             restore_suggested: false,
             active_backend: ActiveBackend::None,
@@ -183,6 +185,7 @@ impl FrameFreshnessMonitor {
             self.last_hash = Some(stats.hash);
             self.last_fresh_qpc_hns = Some(qpc_hns);
             self.stale_since_qpc_hns = None;
+            self.probe_blocked_until_restore = false;
             self.restore_suggested = false;
             self.status = if backend == ActiveBackend::PrintWindow {
                 CaptureStatus::Limited
@@ -197,6 +200,7 @@ impl FrameFreshnessMonitor {
             self.last_hash = Some(stats.hash);
             self.last_fresh_qpc_hns = Some(qpc_hns);
             self.stale_since_qpc_hns = None;
+            self.probe_blocked_until_restore = false;
             self.restore_suggested = false;
             self.status = if backend == ActiveBackend::PrintWindow {
                 CaptureStatus::Limited
@@ -225,6 +229,7 @@ impl FrameFreshnessMonitor {
         self.prune_fps_window(now_hns);
 
         if !is_minimized {
+            self.probe_blocked_until_restore = false;
             if matches!(self.status, CaptureStatus::Frozen | CaptureStatus::Limited) {
                 self.status = CaptureStatus::Active;
                 self.restore_suggested = false;
@@ -253,9 +258,10 @@ impl FrameFreshnessMonitor {
     }
 
     /// Returns `true` when `is_minimized` is true and no fresh/changed frame has arrived for
-    /// `1.5s` (`MINIMIZED_PROBE_THRESHOLD_HNS`), throttled to avoid redundant back-to-back probes.
+    /// `1.5s` (`MINIMIZED_PROBE_THRESHOLD_HNS`), throttled to avoid redundant back-to-back probes
+    /// and latched off after a `TimedOut` or `Hung` outcome until restore or a fresh WGC frame.
     pub fn should_probe_minimized(&self, now_hns: u64, is_minimized: bool) -> bool {
-        if !is_minimized {
+        if !is_minimized || self.probe_blocked_until_restore {
             return false;
         }
 
@@ -296,6 +302,7 @@ impl FrameFreshnessMonitor {
                     self.source_width = *width;
                     self.source_height = *height;
                     self.active_backend = ActiveBackend::PrintWindow;
+                    self.probe_blocked_until_restore = false;
                     self.restore_suggested = false;
                     self.status = CaptureStatus::Limited;
                 } else {
@@ -303,9 +310,12 @@ impl FrameFreshnessMonitor {
                     self.restore_suggested = true;
                 }
             }
-            MinimizedProbeOutcome::TimedOut
-            | MinimizedProbeOutcome::Hung
-            | MinimizedProbeOutcome::Failed => {
+            MinimizedProbeOutcome::TimedOut | MinimizedProbeOutcome::Hung => {
+                self.probe_blocked_until_restore = true;
+                self.status = CaptureStatus::Frozen;
+                self.restore_suggested = true;
+            }
+            MinimizedProbeOutcome::Failed => {
                 self.status = CaptureStatus::Frozen;
                 self.restore_suggested = true;
             }
@@ -458,5 +468,51 @@ mod tests {
             CaptureStatus::Frozen
         );
         assert!(monitor2.restore_suggested());
+    }
+
+    #[test]
+    fn timed_out_or_hung_probe_latches_until_restore_or_fresh_frame() {
+        let mut monitor = FrameFreshnessMonitor::new();
+        let frame1 = solid_bgra(64, 64, 20, 40, 180, 255);
+        let frame2 = solid_bgra(64, 64, 30, 160, 50, 255);
+        let t0 = 100_000_000;
+
+        monitor.on_frame(&frame1, 64, 64, t0, true, ActiveBackend::Wgc);
+        let t_probe1 = t0 + MINIMIZED_PROBE_THRESHOLD_HNS;
+        assert!(monitor.should_probe_minimized(t_probe1, true));
+
+        // After TimedOut, probing is latched off even well past the throttle threshold.
+        assert_eq!(
+            monitor.on_minimized_probe_result(&MinimizedProbeOutcome::TimedOut, t_probe1),
+            CaptureStatus::Frozen
+        );
+        assert!(!monitor.should_probe_minimized(t_probe1 + MINIMIZED_PROBE_THRESHOLD_HNS * 10, true));
+
+        // Restoring the window clears the latch.
+        assert_eq!(
+            monitor.on_idle_tick(t_probe1 + MINIMIZED_PROBE_THRESHOLD_HNS * 11, false),
+            CaptureStatus::Active
+        );
+        let t2 = t_probe1 + MINIMIZED_PROBE_THRESHOLD_HNS * 12;
+        monitor.on_frame(&frame1, 64, 64, t2, true, ActiveBackend::Wgc);
+        assert!(monitor.should_probe_minimized(t2 + MINIMIZED_PROBE_THRESHOLD_HNS, true));
+
+        // Hung also latches off until a fresh non-black WGC frame arrives.
+        assert_eq!(
+            monitor.on_minimized_probe_result(
+                &MinimizedProbeOutcome::Hung,
+                t2 + MINIMIZED_PROBE_THRESHOLD_HNS,
+            ),
+            CaptureStatus::Frozen
+        );
+        assert!(!monitor.should_probe_minimized(t2 + MINIMIZED_PROBE_THRESHOLD_HNS * 5, true));
+
+        // A fresh non-black frame while minimized resets the latch.
+        let t3 = t2 + MINIMIZED_PROBE_THRESHOLD_HNS * 6;
+        assert_eq!(
+            monitor.on_frame(&frame2, 64, 64, t3, true, ActiveBackend::Wgc),
+            CaptureStatus::Active
+        );
+        assert!(monitor.should_probe_minimized(t3 + MINIMIZED_PROBE_THRESHOLD_HNS, true));
     }
 }

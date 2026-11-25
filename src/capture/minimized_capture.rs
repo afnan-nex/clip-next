@@ -1,5 +1,7 @@
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::Duration;
 
@@ -43,20 +45,55 @@ pub enum MinimizedProbeOutcome {
     InvalidWindow,
 }
 
+static PROBE_IN_FLIGHT: LazyLock<Arc<AtomicBool>> =
+    LazyLock::new(|| Arc::new(AtomicBool::new(false)));
+
+struct ProbeInFlightGuard(Arc<AtomicBool>);
+
+impl Drop for ProbeInFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Runs `work` on an isolated disposable thread and enforces `timeout` without joining a hung worker.
+///
+/// At most one probe thread may be in flight globally; if a previous hung probe has not exited yet,
+/// this returns `MinimizedProbeOutcome::TimedOut` immediately without spawning another thread.
 pub fn probe_with_timeout<F>(timeout: Duration, work: F) -> MinimizedProbeOutcome
 where
     F: FnOnce() -> MinimizedProbeOutcome + Send + 'static,
 {
+    probe_with_timeout_guarded(&PROBE_IN_FLIGHT, timeout, work)
+}
+
+fn probe_with_timeout_guarded<F>(
+    in_flight: &Arc<AtomicBool>,
+    timeout: Duration,
+    work: F,
+) -> MinimizedProbeOutcome
+where
+    F: FnOnce() -> MinimizedProbeOutcome + Send + 'static,
+{
+    if in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return MinimizedProbeOutcome::TimedOut;
+    }
+
+    let in_flight_worker = Arc::clone(in_flight);
     let (tx, rx) = bounded::<MinimizedProbeOutcome>(1);
     if thread::Builder::new()
         .name("ur-printwindow-probe".to_string())
         .spawn(move || {
+            let _guard = ProbeInFlightGuard(in_flight_worker);
             let outcome = work();
             let _ = tx.try_send(outcome);
         })
         .is_err()
     {
+        in_flight.store(false, Ordering::Release);
         return MinimizedProbeOutcome::Failed;
     }
 
@@ -248,8 +285,9 @@ mod tests {
 
     #[test]
     fn probe_times_out_within_500ms_without_joining_hung_worker() {
+        let guard = Arc::new(AtomicBool::new(false));
         let start = Instant::now();
-        let outcome = probe_with_timeout(MINIMIZED_PROBE_TIMEOUT, || {
+        let outcome = probe_with_timeout_guarded(&guard, MINIMIZED_PROBE_TIMEOUT, || {
             // Simulate a hung third-party window exceeding the 500 ms sandbox.
             thread::sleep(Duration::from_millis(2_500));
             MinimizedProbeOutcome::Failed
@@ -261,6 +299,43 @@ mod tests {
             elapsed >= Duration::from_millis(450) && elapsed < Duration::from_millis(1_200),
             "expected ~500ms timeout without joining hung thread, got {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn repeated_probe_while_in_flight_does_not_spawn_second_thread() {
+        use std::sync::atomic::AtomicUsize;
+
+        let guard = Arc::new(AtomicBool::new(false));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = bounded::<()>(1);
+
+        let count_first = Arc::clone(&spawn_count);
+        let first = probe_with_timeout_guarded(&guard, Duration::from_millis(50), move || {
+            count_first.fetch_add(1, Ordering::SeqCst);
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            MinimizedProbeOutcome::Failed
+        });
+        assert_eq!(first, MinimizedProbeOutcome::TimedOut);
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+        // While the first probe is still in flight, a second probe must not spawn a new thread.
+        let count_second = Arc::clone(&spawn_count);
+        let start = Instant::now();
+        let second = probe_with_timeout_guarded(&guard, Duration::from_millis(500), move || {
+            count_second.fetch_add(1, Ordering::SeqCst);
+            MinimizedProbeOutcome::Failed
+        });
+        assert_eq!(second, MinimizedProbeOutcome::TimedOut);
+        assert!(start.elapsed() < Duration::from_millis(50));
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
+
+        // Unblock the first probe and wait briefly for its guard to drop.
+        let _ = release_tx.send(());
+        let wait_start = Instant::now();
+        while guard.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(1) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!guard.load(Ordering::Acquire));
     }
 
     #[test]
