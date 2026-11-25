@@ -422,22 +422,13 @@ impl NamedPipeVideoWriter {
         }
 
         let connect_result = tokio::select! {
-            res = async {
-                tokio::time::timeout(PIPE_CONNECT_TIMEOUT, server.connect())
-                    .await
-                    .map_err(|_| "Timed out waiting 5s for ffmpeg.exe to open video pipe".to_owned())?
-                    .map_err(|err| format!("Named pipe connect failed: {err}"))?;
-                for rx in audio_connect_rxs {
-                    match rx.await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => return Err(err),
-                        Err(_) => {
-                            return Err("Audio pipe connect task exited unexpectedly".to_owned());
-                        }
-                    }
+            res = tokio::time::timeout(PIPE_CONNECT_TIMEOUT, server.connect()) => {
+                match res {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(err)) => Err(format!("Named pipe connect failed: {err}")),
+                    Err(_) => Err("Timed out waiting 5s for ffmpeg.exe to open video pipe".to_owned()),
                 }
-                Ok(())
-            } => res,
+            }
             status = child.wait() => {
                 let code = status.ok().and_then(|s| s.code());
                 Err(format!("ffmpeg.exe exited early during startup (exit code {code:?})"))
@@ -505,6 +496,24 @@ impl NamedPipeVideoWriter {
                 "ffmpeg.exe exited immediately after pipe connect (exit code {:?}){tail_msg}",
                 status.code()
             ));
+        }
+
+        // Non-blocking check: if any audio pipe connect task already failed during startup,
+        // abort and surface the error immediately without deadlocking FFmpeg's sequential input open.
+        for mut rx in audio_connect_rxs.drain(..) {
+            if let Ok(Err(err)) = rx.try_recv() {
+                for handle in audio_writer_tasks.drain(..) {
+                    handle.abort();
+                }
+                let _ = child.kill().await;
+                if let Some(t) = stdout_task {
+                    let _ = t.await;
+                }
+                if let Some(t) = stderr_task {
+                    let _ = t.await;
+                }
+                return Err(err);
+            }
         }
 
         let queue = BoundedPipeQueue::new(frame_queue_limit);
