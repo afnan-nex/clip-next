@@ -1,0 +1,53 @@
+{
+  "contract": "1.0.0",
+  "flavor": "core",
+  "milestone": null,
+  "phases": [
+    {
+      "number": "1",
+      "name": "Foundation, Storage, Logging & FFmpeg Discovery",
+      "status": "complete"
+    },
+    {
+      "number": "2",
+      "name": "Window & Display Enumeration",
+      "status": "complete"
+    },
+    {
+      "number": "3",
+      "name": "Capture Proof of Concept & Minimized-Window Freshness Validation",
+      "status": "pending"
+    },
+    {
+      "number": "4",
+      "name": "Video Recording Pipeline & Crash-Safe Muxing",
+      "status": "pending"
+    },
+    {
+      "number": "5",
+      "name": "Independent WASAPI Audio & A/V Synchronization",
+      "status": "pending"
+    },
+    {
+      "number": "6",
+      "name": "Target-Size Compression Engine & Recording History Metadata",
+      "status": "pending"
+    },
+    {
+      "number": "7",
+      "name": "Complete Native UI, Shortcuts & User Workflows",
+      "status": "pending"
+    },
+    {
+      "number": "8",
+      "name": "GPU Pipeline Optimization, Soak Verification & Standalone Packaging",
+      "status": "pending"
+    }
+  ],
+  "next": {
+    "command": "/gsd-progress --next",
+    "label": "Advance to the next step (plan phase 3)",
+    "reason": "Phase 3 of 8 — needs a plan"
+  },
+  "updated_at": "2026-11-25T16:09:28.854Z"
+}
