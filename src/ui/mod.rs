@@ -14,7 +14,7 @@ use eframe::egui;
 use crate::capture::{PreviewSlot, describe_status};
 use crate::storage::AppSettings;
 use crate::utils::{
-    AppSnapshot, CaptureStatus, EncoderStatus, NavView, SelectedSource, ThemeMode,
+    AppSnapshot, CaptureStatus, EncoderStatus, NavView, RecordingState, SelectedSource, ThemeMode,
     WindowCompatibility, WindowSourceInfo,
 };
 
@@ -234,6 +234,98 @@ impl PreviewPresenter {
     pub fn texture(&self) -> Option<&egui::TextureHandle> {
         self.texture.as_ref()
     }
+}
+
+/// Format elapsed milliseconds into `HH:MM:SS`.
+pub fn format_elapsed_ms(elapsed_ms: u64) -> String {
+    let total_secs = elapsed_ms / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    format!("{hours:02}:{mins:02}:{secs:02}")
+}
+
+/// Returns `true` when recording can be started from the current `AppSnapshot`.
+pub fn can_start_recording(snapshot: &AppSnapshot) -> bool {
+    let disk_ok = snapshot
+        .disk_status
+        .as_ref()
+        .is_none_or(|d| d.writable && d.sufficient);
+    !snapshot.recording_state.is_active() && snapshot.selected_source.is_some() && disk_ok
+}
+
+/// Render a compact colored status badge for all 9 `RecordingState` lifecycle states (`D-05`).
+pub fn recording_state_badge(ui: &mut egui::Ui, state: RecordingState) {
+    let (ok, warn, err, muted) = semantic_colors(ui);
+    let rec_color = if ui.visuals().dark_mode {
+        egui::Color32::from_rgb(235, 75, 75)
+    } else {
+        egui::Color32::from_rgb(185, 28, 28)
+    };
+    let color = match state {
+        RecordingState::Idle => muted,
+        RecordingState::Initializing
+        | RecordingState::Paused
+        | RecordingState::Stopping
+        | RecordingState::Finalizing
+        | RecordingState::Recovering => warn,
+        RecordingState::Recording => rec_color,
+        RecordingState::Completed => ok,
+        RecordingState::Failed => err,
+    };
+    ui.colored_label(color, format!("[{}]", state.label()));
+}
+
+/// Render crash-recovery / fallback notice banner with optional software-encoder retry and dismiss actions.
+pub fn render_recording_notice_banner(
+    ui: &mut egui::Ui,
+    snapshot: &AppSnapshot,
+) -> Vec<UiAction> {
+    let mut actions = Vec::new();
+    if snapshot.recording_notice.is_none()
+        && snapshot.recovery_file_path.is_none()
+        && !snapshot.can_retry_software
+    {
+        return actions;
+    }
+
+    let (_, warn, err, _) = semantic_colors(ui);
+    let accent = if snapshot.recording_state == RecordingState::Failed {
+        err
+    } else {
+        warn
+    };
+
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(accent, "Recording Notice:");
+            if let Some(notice) = &snapshot.recording_notice {
+                ui.label(notice);
+            }
+        });
+
+        if let Some(recovery_path) = &snapshot.recovery_file_path {
+            ui.small(format!(
+                "Preserved / recovered file: {}",
+                recovery_path.display()
+            ));
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            if snapshot.can_retry_software
+                && !snapshot.recording_state.is_active()
+                && ui.button("Retry with Software Encoder").clicked()
+            {
+                actions.push(UiAction::RetrySoftwareRecording);
+            }
+            if ui.button("Dismiss").clicked() {
+                actions.push(UiAction::DismissRecordingNotice);
+            }
+        });
+    });
+
+    actions
 }
 
 /// Render a compact colored status badge for all 6 canonical `CaptureStatus` states (`CAP-04`, `D-03`, `D-05`).

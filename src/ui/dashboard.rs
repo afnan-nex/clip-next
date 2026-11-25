@@ -2,10 +2,11 @@ use eframe::egui;
 
 use crate::storage::AppSettings;
 use crate::ui::{
-    PreviewPresenter, UiAction, encoder_status_badge, format_bytes, render_live_preview_panel,
-    semantic_colors, window_compatibility_badge,
+    PreviewPresenter, UiAction, can_start_recording, encoder_status_badge, format_bytes,
+    format_elapsed_ms, recording_state_badge, render_live_preview_panel,
+    render_recording_notice_banner, semantic_colors, window_compatibility_badge,
 };
-use crate::utils::{AppSnapshot, EncoderStatus, NavView, SelectedSource};
+use crate::utils::{AppSnapshot, EncoderStatus, NavView, RecordingState, SelectedSource};
 
 /// Render the Dashboard operational overview from immutable `AppSnapshot` and `AppSettings`.
 pub fn render(
@@ -20,6 +21,69 @@ pub fn render(
         ui.heading("Dashboard");
         ui.label("Operational readiness for bundled FFmpeg discovery, storage mode, and output disk guard.");
         ui.add_space(8.0);
+
+        // Compact Recording Control Bar (D-05)
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Recording:");
+                recording_state_badge(ui, snapshot.recording_state);
+                ui.monospace(format_elapsed_ms(snapshot.recording_telemetry.elapsed_ms));
+
+                let start_enabled = can_start_recording(snapshot);
+                if ui
+                    .add_enabled(start_enabled, egui::Button::new("Start"))
+                    .clicked()
+                {
+                    actions.push(UiAction::StartRecording);
+                }
+
+                if snapshot.recording_state == RecordingState::Paused {
+                    if ui.button("Resume").clicked() {
+                        actions.push(UiAction::ResumeRecording);
+                    }
+                } else {
+                    let pause_enabled = snapshot.recording_state == RecordingState::Recording;
+                    if ui
+                        .add_enabled(pause_enabled, egui::Button::new("Pause"))
+                        .clicked()
+                    {
+                        actions.push(UiAction::PauseRecording);
+                    }
+                }
+
+                let stop_enabled = matches!(
+                    snapshot.recording_state,
+                    RecordingState::Recording | RecordingState::Paused
+                );
+                if ui
+                    .add_enabled(stop_enabled, egui::Button::new("Stop"))
+                    .clicked()
+                {
+                    actions.push(UiAction::StopRecording);
+                }
+
+                if snapshot.recording_state.is_active() {
+                    ui.label("·");
+                    ui.label(format!(
+                        "{:.1} FPS ({})",
+                        snapshot.recording_telemetry.encoded_fps,
+                        snapshot
+                            .recording_telemetry
+                            .active_encoder
+                            .as_deref()
+                            .unwrap_or("—")
+                    ));
+                }
+            });
+        });
+        ui.add_space(8.0);
+
+        let notice_actions = render_recording_notice_banner(ui, snapshot);
+        if !notice_actions.is_empty() {
+            actions.extend(notice_actions);
+            ui.add_space(8.0);
+        }
 
         if let Some(banner) = &snapshot.status_banner {
             egui::Frame::group(ui.style()).show(ui, |ui| {

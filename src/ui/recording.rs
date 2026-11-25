@@ -1,8 +1,11 @@
 use eframe::egui;
 
 use crate::storage::AppSettings;
-use crate::ui::UiAction;
-use crate::utils::{AppSnapshot, EncoderStatus, NavView};
+use crate::ui::{
+    UiAction, can_start_recording, format_bytes, format_elapsed_ms, recording_state_badge,
+    render_recording_notice_banner, semantic_colors,
+};
+use crate::utils::{AppSnapshot, EncoderStatus, NavView, QualityPreset, RecordingState};
 
 const CONTAINERS: [&str; 2] = ["mp4", "mkv"];
 const VIDEO_CODECS: [(&str, &str, &str); 3] = [
@@ -15,6 +18,13 @@ const RESOLUTION_OPTIONS: [(&str, &str); 3] = [
     ("original", "Original (Native Source)"),
     ("1920x1080", "1920x1080 (1080p)"),
     ("1280x720", "1280x720 (720p)"),
+];
+const HW_PREFERENCES: [(&str, &str); 5] = [
+    ("auto", "Auto (Best Available)"),
+    ("nvenc", "NVIDIA NVENC"),
+    ("qsv", "Intel Quick Sync"),
+    ("amf", "AMD AMF"),
+    ("software", "Software Only (CPU)"),
 ];
 
 fn codec_readiness_label(snapshot: &AppSnapshot, codec_family: &str) -> String {
@@ -52,7 +62,29 @@ fn codec_readiness_label(snapshot: &AppSnapshot, codec_family: &str) -> String {
     }
 }
 
-/// Render the Recording Settings view bound to `settings.recording`.
+fn preset_setting_key(preset: QualityPreset) -> &'static str {
+    match preset {
+        QualityPreset::VeryLow => "very_low",
+        QualityPreset::Low => "low",
+        QualityPreset::Balanced => "balanced",
+        QualityPreset::High => "high",
+        QualityPreset::VeryHigh => "very_high",
+        QualityPreset::Custom => "custom",
+    }
+}
+
+fn parse_custom_wxh(text: &str) -> Option<(u32, u32)> {
+    let (w_str, h_str) = text.trim().split_once(['x', 'X'])?;
+    let w = w_str.trim().parse::<u32>().ok()?;
+    let h = h_str.trim().parse::<u32>().ok()?;
+    if w >= 2 && h >= 2 {
+        Some((w & !1, h & !1))
+    } else {
+        None
+    }
+}
+
+/// Render the Recording view with Session Controls, Telemetry, Recovery Banner, and Config (`D-01`, `D-02`, `D-05`, `CAP-06`).
 pub fn render(
     ui: &mut egui::Ui,
     snapshot: &AppSnapshot,
@@ -60,131 +92,422 @@ pub fn render(
 ) -> Vec<UiAction> {
     let mut actions = Vec::new();
     let mut changed = false;
+    let is_active = snapshot.recording_state.is_active();
+    let (_, warn_color, err_color, _) = semantic_colors(ui);
 
     egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.heading("Recording Settings");
-        ui.label("Configure default container, video codec, frame rate, resolution, and cursor capture.");
+        ui.heading("Recording");
+        ui.label("Start, pause, or stop video recording and configure container, codec, quality preset, FPS, and resolution.");
         ui.add_space(8.0);
 
+        // Session Control Bar
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.strong("Video Encoding & Output Format");
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Session Control");
+                recording_state_badge(ui, snapshot.recording_state);
+                ui.separator();
+                ui.monospace(format_elapsed_ms(snapshot.recording_telemetry.elapsed_ms));
+            });
             ui.separator();
 
-            egui::Grid::new("recording_settings_grid")
-                .num_columns(2)
-                .spacing([16.0, 8.0])
-                .show(ui, |ui| {
-                    // Container format
-                    ui.label("Container format:");
-                    let prev_format = settings.recording.format.clone();
-                    egui::ComboBox::from_id_salt("recording_format_combo")
-                        .selected_text(settings.recording.format.to_uppercase())
-                        .show_ui(ui, |ui| {
-                            for container in CONTAINERS {
-                                ui.selectable_value(
-                                    &mut settings.recording.format,
-                                    container.to_owned(),
-                                    container.to_uppercase(),
-                                );
-                            }
-                        });
-                    if settings.recording.format != prev_format {
-                        changed = true;
-                    }
-                    ui.end_row();
-
-                    // Video codec annotated with probed capability readiness
-                    ui.label("Video codec:");
-                    let prev_codec = settings.recording.video_codec.clone();
-                    let current_codec_label = VIDEO_CODECS
-                        .iter()
-                        .find(|(id, _, _)| *id == settings.recording.video_codec)
-                        .map(|(_, label, family)| {
-                            format!("{label} — {}", codec_readiness_label(snapshot, family))
-                        })
-                        .unwrap_or_else(|| settings.recording.video_codec.clone());
-
-                    egui::ComboBox::from_id_salt("recording_codec_combo")
-                        .selected_text(current_codec_label)
-                        .show_ui(ui, |ui| {
-                            for (id, label, family) in VIDEO_CODECS {
-                                let readiness = codec_readiness_label(snapshot, family);
-                                ui.selectable_value(
-                                    &mut settings.recording.video_codec,
-                                    id.to_owned(),
-                                    format!("{label} ({readiness})"),
-                                );
-                            }
-                        });
-                    if settings.recording.video_codec != prev_codec {
-                        changed = true;
-                    }
-                    ui.end_row();
-
-                    // FPS selector
-                    ui.label("Frame rate (FPS):");
-                    let prev_fps = settings.recording.fps;
-                    egui::ComboBox::from_id_salt("recording_fps_combo")
-                        .selected_text(format!("{} FPS", settings.recording.fps))
-                        .show_ui(ui, |ui| {
-                            for fps in FPS_OPTIONS {
-                                ui.selectable_value(
-                                    &mut settings.recording.fps,
-                                    fps,
-                                    format!("{fps} FPS"),
-                                );
-                            }
-                        });
-                    if settings.recording.fps != prev_fps {
-                        changed = true;
-                    }
-                    ui.end_row();
-
-                    // Resolution selector
-                    ui.label("Target resolution:");
-                    let prev_res = settings.recording.resolution.clone();
-                    let current_res_label = RESOLUTION_OPTIONS
-                        .iter()
-                        .find(|(id, _)| *id == settings.recording.resolution)
-                        .map(|(_, label)| (*label).to_owned())
-                        .unwrap_or_else(|| settings.recording.resolution.clone());
-
-                    egui::ComboBox::from_id_salt("recording_resolution_combo")
-                        .selected_text(current_res_label)
-                        .show_ui(ui, |ui| {
-                            for (id, label) in RESOLUTION_OPTIONS {
-                                ui.selectable_value(
-                                    &mut settings.recording.resolution,
-                                    id.to_owned(),
-                                    label,
-                                );
-                            }
-                        });
-                    if settings.recording.resolution != prev_res {
-                        changed = true;
-                    }
-                    ui.end_row();
-
-                    // Cursor visibility
-                    ui.label("Cursor capture:");
-                    if ui
-                        .checkbox(
-                            &mut settings.recording.cursor_visible,
-                            "Include mouse cursor in recordings",
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.end_row();
-                });
-
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui.button("Save Recording Settings").clicked() || changed {
-                    actions.push(UiAction::SaveSettings(Box::new(settings.clone())));
+            ui.horizontal_wrapped(|ui| {
+                let start_enabled = can_start_recording(snapshot);
+                if ui
+                    .add_enabled(start_enabled, egui::Button::new("Start Recording"))
+                    .clicked()
+                {
+                    actions.push(UiAction::StartRecording);
                 }
+
+                if snapshot.recording_state == RecordingState::Paused {
+                    if ui.button("Resume").clicked() {
+                        actions.push(UiAction::ResumeRecording);
+                    }
+                } else {
+                    let pause_enabled = snapshot.recording_state == RecordingState::Recording;
+                    if ui
+                        .add_enabled(pause_enabled, egui::Button::new("Pause"))
+                        .clicked()
+                    {
+                        actions.push(UiAction::PauseRecording);
+                    }
+                }
+
+                let stop_enabled = matches!(
+                    snapshot.recording_state,
+                    RecordingState::Recording | RecordingState::Paused
+                );
+                if ui
+                    .add_enabled(stop_enabled, egui::Button::new("Stop"))
+                    .clicked()
+                {
+                    actions.push(UiAction::StopRecording);
+                }
+            });
+
+            ui.add_space(6.0);
+            let tel = &snapshot.recording_telemetry;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Encoded FPS: {:.1}", tel.encoded_fps));
+                ui.label("·");
+                ui.label(format!("Dropped Frames: {}", tel.dropped_frames));
+                ui.label("·");
+                ui.label(format!(
+                    "Encoder: {}",
+                    tel.active_encoder.as_deref().unwrap_or("—")
+                ));
+                if tel.bytes_written > 0 {
+                    ui.label("·");
+                    ui.label(format!("Size: {}", format_bytes(tel.bytes_written)));
+                }
+            });
+
+            if let Some(out_path) = &tel.output_path {
+                ui.small(format!("Output: {}", out_path.display()));
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // Source & Disk-Space Pre-Check Warnings
+        if snapshot.selected_source.is_none() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(warn_color, "No capture source selected.");
+                    if ui.button("Select Source").clicked() {
+                        actions.push(UiAction::SelectView(NavView::CaptureSources));
+                    }
+                });
+            });
+            ui.add_space(8.0);
+        }
+
+        if let Some(disk) = &snapshot.disk_status
+            && (!disk.writable || !disk.sufficient)
+        {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let color = if !disk.writable { err_color } else { warn_color };
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(color, "Disk Pre-Check Warning:");
+                    ui.label(&disk.message);
+                    if ui.button("Re-check Disk").clicked() {
+                        actions.push(UiAction::ValidateOutputDir(
+                            settings.recording.output_directory.clone(),
+                        ));
+                    }
+                });
+            });
+            ui.add_space(8.0);
+        }
+
+        // Crash-Recovery / Fallback Notice Banner
+        let notice_actions = render_recording_notice_banner(ui, snapshot);
+        if !notice_actions.is_empty() {
+            actions.extend(notice_actions);
+            ui.add_space(8.0);
+        }
+
+        // Configuration Selectors (locked while active)
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.strong("Video Encoding & Output Format");
+                if is_active {
+                    ui.weak("(Locked while recording is active)");
+                }
+            });
+            ui.separator();
+
+            ui.add_enabled_ui(!is_active, |ui| {
+                egui::Grid::new("recording_settings_grid")
+                    .num_columns(2)
+                    .spacing([16.0, 8.0])
+                    .show(ui, |ui| {
+                        // Container format
+                        ui.label("Container format:");
+                        let prev_format = settings.recording.format.clone();
+                        egui::ComboBox::from_id_salt("recording_format_combo")
+                            .selected_text(settings.recording.format.to_uppercase())
+                            .show_ui(ui, |ui| {
+                                for container in CONTAINERS {
+                                    ui.selectable_value(
+                                        &mut settings.recording.format,
+                                        container.to_owned(),
+                                        container.to_uppercase(),
+                                    );
+                                }
+                            });
+                        if settings.recording.format != prev_format {
+                            if settings.recording.format.eq_ignore_ascii_case("mp4")
+                                && settings.recording.video_codec.eq_ignore_ascii_case("av1")
+                            {
+                                settings.recording.video_codec = "h264".to_owned();
+                            }
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        // Video codec annotated with probed capability readiness
+                        ui.label("Video codec:");
+                        let prev_codec = settings.recording.video_codec.clone();
+                        let is_mkv = settings.recording.format.eq_ignore_ascii_case("mkv");
+                        let current_codec_label = VIDEO_CODECS
+                            .iter()
+                            .find(|(id, _, _)| *id == settings.recording.video_codec)
+                            .map(|(_, label, family)| {
+                                format!("{label} — {}", codec_readiness_label(snapshot, family))
+                            })
+                            .unwrap_or_else(|| settings.recording.video_codec.clone());
+
+                        egui::ComboBox::from_id_salt("recording_codec_combo")
+                            .selected_text(current_codec_label)
+                            .show_ui(ui, |ui| {
+                                for (id, label, family) in VIDEO_CODECS {
+                                    if id == "av1" && !is_mkv {
+                                        continue;
+                                    }
+                                    let readiness = codec_readiness_label(snapshot, family);
+                                    ui.selectable_value(
+                                        &mut settings.recording.video_codec,
+                                        id.to_owned(),
+                                        format!("{label} ({readiness})"),
+                                    );
+                                }
+                            });
+                        if settings.recording.video_codec != prev_codec {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        // Quality Preset (6 tiers)
+                        ui.label("Quality preset:");
+                        let current_preset =
+                            QualityPreset::from_setting(&settings.recording.quality_preset);
+                        let mut selected_preset = current_preset;
+                        egui::ComboBox::from_id_salt("recording_quality_preset_combo")
+                            .selected_text(current_preset.label())
+                            .show_ui(ui, |ui| {
+                                for preset in QualityPreset::ALL {
+                                    ui.selectable_value(
+                                        &mut selected_preset,
+                                        preset,
+                                        preset.label(),
+                                    );
+                                }
+                            });
+                        if selected_preset != current_preset {
+                            settings.recording.quality_preset =
+                                preset_setting_key(selected_preset).to_owned();
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        if selected_preset == QualityPreset::Custom {
+                            ui.label("Custom CRF (1-51):");
+                            let mut crf = settings.recording.custom_crf.clamp(1, 51);
+                            if ui
+                                .add(egui::Slider::new(&mut crf, 1..=51).text("CRF"))
+                                .changed()
+                            {
+                                settings.recording.custom_crf = crf;
+                                changed = true;
+                            }
+                            ui.end_row();
+
+                            ui.label("Custom bitrate (kbps):");
+                            ui.horizontal(|ui| {
+                                let mut use_bitrate =
+                                    settings.recording.custom_bitrate_kbps.is_some();
+                                if ui
+                                    .checkbox(&mut use_bitrate, "Use target bitrate")
+                                    .changed()
+                                {
+                                    settings.recording.custom_bitrate_kbps =
+                                        if use_bitrate { Some(8000) } else { None };
+                                    changed = true;
+                                }
+                                if let Some(kbps) = &mut settings.recording.custom_bitrate_kbps
+                                    && ui
+                                        .add(
+                                            egui::DragValue::new(kbps)
+                                                .range(500..=100_000)
+                                                .speed(100)
+                                                .suffix(" kbps"),
+                                        )
+                                        .changed()
+                                {
+                                    changed = true;
+                                }
+                            });
+                            ui.end_row();
+                        }
+
+                        // Hardware encoder preference
+                        ui.label("Hardware encoder:");
+                        let prev_hw = settings.advanced.hardware_encoding.clone();
+                        let current_hw_label = HW_PREFERENCES
+                            .iter()
+                            .find(|(id, _)| *id == settings.advanced.hardware_encoding)
+                            .map(|(_, label)| (*label).to_owned())
+                            .unwrap_or_else(|| settings.advanced.hardware_encoding.clone());
+                        egui::ComboBox::from_id_salt("recording_hw_encoder_combo")
+                            .selected_text(current_hw_label)
+                            .show_ui(ui, |ui| {
+                                for (id, label) in HW_PREFERENCES {
+                                    ui.selectable_value(
+                                        &mut settings.advanced.hardware_encoding,
+                                        id.to_owned(),
+                                        label,
+                                    );
+                                }
+                            });
+                        if settings.advanced.hardware_encoding != prev_hw {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        // FPS selector (15 / 24 / 30 / 60 / Custom)
+                        ui.label("Frame rate (FPS):");
+                        ui.horizontal(|ui| {
+                            let is_preset_fps = FPS_OPTIONS.contains(&settings.recording.fps);
+                            let selected_fps_label = if is_preset_fps {
+                                format!("{} FPS", settings.recording.fps)
+                            } else {
+                                format!("Custom ({} FPS)", settings.recording.fps)
+                            };
+                            let prev_fps = settings.recording.fps;
+                            egui::ComboBox::from_id_salt("recording_fps_combo")
+                                .selected_text(selected_fps_label)
+                                .show_ui(ui, |ui| {
+                                    for fps in FPS_OPTIONS {
+                                        ui.selectable_value(
+                                            &mut settings.recording.fps,
+                                            fps,
+                                            format!("{fps} FPS"),
+                                        );
+                                    }
+                                    if ui
+                                        .selectable_label(!is_preset_fps, "Custom (1-120)")
+                                        .clicked()
+                                        && is_preset_fps
+                                    {
+                                        settings.recording.fps = 45;
+                                    }
+                                });
+                            if settings.recording.fps != prev_fps {
+                                changed = true;
+                            }
+
+                            let mut custom_fps = settings.recording.fps.clamp(1, 120);
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut custom_fps)
+                                        .range(1..=120)
+                                        .suffix(" fps"),
+                                )
+                                .changed()
+                            {
+                                settings.recording.fps = custom_fps;
+                                changed = true;
+                            }
+                        });
+                        ui.end_row();
+
+                        // Resolution selector (Original / 1080p / 720p / Custom WxH)
+                        ui.label("Target resolution:");
+                        ui.vertical(|ui| {
+                            let prev_res = settings.recording.resolution.clone();
+                            let is_preset_res = RESOLUTION_OPTIONS
+                                .iter()
+                                .any(|(id, _)| *id == settings.recording.resolution);
+                            let current_res_label = RESOLUTION_OPTIONS
+                                .iter()
+                                .find(|(id, _)| *id == settings.recording.resolution)
+                                .map(|(_, label)| (*label).to_owned())
+                                .unwrap_or_else(|| {
+                                    format!("Custom ({})", settings.recording.resolution)
+                                });
+
+                            egui::ComboBox::from_id_salt("recording_resolution_combo")
+                                .selected_text(current_res_label)
+                                .show_ui(ui, |ui| {
+                                    for (id, label) in RESOLUTION_OPTIONS {
+                                        ui.selectable_value(
+                                            &mut settings.recording.resolution,
+                                            id.to_owned(),
+                                            label,
+                                        );
+                                    }
+                                    if ui
+                                        .selectable_label(!is_preset_res, "Custom (WxH)")
+                                        .clicked()
+                                        && is_preset_res
+                                    {
+                                        settings.recording.resolution = "1600x900".to_owned();
+                                    }
+                                });
+                            if settings.recording.resolution != prev_res {
+                                changed = true;
+                            }
+
+                            if !RESOLUTION_OPTIONS
+                                .iter()
+                                .any(|(id, _)| *id == settings.recording.resolution)
+                            {
+                                let buf_id = ui.make_persistent_id("recording_custom_res_buf");
+                                let mut buf = ui.data_mut(|d| {
+                                    d.get_temp::<String>(buf_id).unwrap_or_else(|| {
+                                        settings.recording.resolution.clone()
+                                    })
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Custom WxH:");
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut buf)
+                                            .desired_width(110.0)
+                                            .hint_text("1600x900"),
+                                    );
+                                    if resp.changed() {
+                                        if let Some((w, h)) = parse_custom_wxh(&buf) {
+                                            let normalized = format!("{w}x{h}");
+                                            if settings.recording.resolution != normalized {
+                                                settings.recording.resolution = normalized;
+                                                changed = true;
+                                            }
+                                        }
+                                        ui.data_mut(|d| d.insert_temp(buf_id, buf.clone()));
+                                    }
+                                    if parse_custom_wxh(&buf).is_none() {
+                                        ui.colored_label(warn_color, "Enter WxH (e.g. 1600x900)");
+                                    }
+                                });
+                            }
+                        });
+                        ui.end_row();
+
+                        // Cursor visibility
+                        ui.label("Cursor capture:");
+                        if ui
+                            .checkbox(
+                                &mut settings.recording.cursor_visible,
+                                "Include mouse cursor in recordings",
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
+                    });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Save Recording Settings").clicked() || changed {
+                        actions.push(UiAction::SaveSettings(Box::new(settings.clone())));
+                    }
+                });
             });
         });
 
@@ -205,18 +528,6 @@ pub fn render(
             if ui.button("Change Output Folder in Settings").clicked() {
                 actions.push(UiAction::SelectView(NavView::Settings));
             }
-        });
-
-        ui.add_space(10.0);
-
-        // Phase 4 pipeline boundary notice
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.strong("Phase 4 Recording Pipeline Readiness");
-            ui.separator();
-            ui.label(
-                "These settings persist immediately to config/settings.json. Live FFmpeg named-pipe muxing, hardware encoder fallback selection, and Start/Pause/Stop controls arrive in Phase 4.",
-            );
         });
     });
 
