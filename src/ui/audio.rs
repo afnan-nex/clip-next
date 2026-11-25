@@ -226,15 +226,16 @@ pub fn render(
 
                     ui.label("Microphone gain:");
                     ui.add_enabled_ui(settings.audio.microphone_enabled, |ui| {
-                        let prev_gain = settings.audio.microphone_gain_percent;
-                        ui.add(
+                        let gain_resp = ui.add(
                             egui::Slider::new(
                                 &mut settings.audio.microphone_gain_percent,
                                 0..=200,
                             )
                             .suffix("%"),
                         );
-                        if settings.audio.microphone_gain_percent != prev_gain {
+                        if gain_resp.drag_stopped()
+                            || (gain_resp.changed() && !gain_resp.dragged())
+                        {
                             changed = true;
                         }
                     });

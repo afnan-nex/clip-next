@@ -422,7 +422,7 @@ async fn run_coordinator_loop(
     );
 
     // 1b. Startup audio endpoint enumeration & initial telemetry
-    refresh_audio_devices(&snapshot, &ui_ctx_slot);
+    refresh_audio_devices(&snapshot, &ui_ctx_slot).await;
     if let Ok(mut guard) = snapshot.write() {
         guard.audio_telemetry = audio_manager.telemetry_snapshot();
     }
@@ -482,7 +482,7 @@ async fn run_coordinator_loop(
                 continue;
             }
             _ = hotplug_notify.notified() => {
-                refresh_audio_devices(&snapshot, &ui_ctx_slot);
+                refresh_audio_devices(&snapshot, &ui_ctx_slot).await;
                 continue;
             }
         };
@@ -501,7 +501,7 @@ async fn run_coordinator_loop(
                 }
             }
             CoordinatorCommand::Ui(UiCommand::RefreshAudioDevices) => {
-                refresh_audio_devices(&snapshot, &ui_ctx_slot);
+                refresh_audio_devices(&snapshot, &ui_ctx_slot).await;
             }
             CoordinatorCommand::Ui(UiCommand::SelectSource(source)) => {
                 if active_recording.is_some() {
@@ -689,24 +689,41 @@ async fn run_coordinator_loop(
                 }
 
                 let settings_path = paths.config_dir().join("settings.json");
-                match storage::save_atomic(&settings_path, &current_settings) {
+                let settings_to_save = current_settings.clone();
+                let output_dir = current_settings.recording.output_directory.clone();
+                let (save_res, disk_res) = tokio::task::spawn_blocking(move || {
+                    let save_res = storage::save_atomic(&settings_path, &settings_to_save)
+                        .map_err(anyhow::Error::from);
+                    let disk_res =
+                        storage::validate_output_directory(&output_dir, DEFAULT_MIN_FREE_BYTES)
+                            .map_err(anyhow::Error::from);
+                    (save_res, disk_res)
+                })
+                .await
+                .unwrap_or_else(|err| {
+                    (
+                        Err(anyhow::anyhow!("Settings save task panicked: {err}")),
+                        Err(anyhow::anyhow!("Disk validation task panicked: {err}")),
+                    )
+                });
+
+                match save_res {
                     Ok(()) => {
                         tracing::info!("Saved settings.json atomically");
                         if let Ok(mut guard) = snapshot.write() {
                             guard.status_banner = Some("Settings saved.".to_string());
                         }
-                        notify_ui(&ui_ctx_slot);
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "Failed to save settings.json");
                         if let Ok(mut guard) = snapshot.write() {
                             guard.status_banner = Some(format!("Failed to save settings: {err}"));
                         }
-                        notify_ui(&ui_ctx_slot);
                     }
                 }
-                run_disk_validation(
+                apply_disk_validation_result(
                     &current_settings.recording.output_directory,
+                    disk_res,
                     &snapshot,
                     &ui_ctx_slot,
                 );
@@ -973,7 +990,18 @@ fn run_disk_validation(
     snapshot: &Arc<RwLock<AppSnapshot>>,
     ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
 ) {
-    match storage::validate_output_directory(dir, DEFAULT_MIN_FREE_BYTES) {
+    let result = storage::validate_output_directory(dir, DEFAULT_MIN_FREE_BYTES)
+        .map_err(anyhow::Error::from);
+    apply_disk_validation_result(dir, result, snapshot, ui_ctx_slot);
+}
+
+fn apply_disk_validation_result(
+    dir: &std::path::Path,
+    result: anyhow::Result<crate::utils::DiskCheckStatus>,
+    snapshot: &Arc<RwLock<AppSnapshot>>,
+    ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
+) {
+    match result {
         Ok(disk) => {
             tracing::info!(
                 path = %disk.path.display(),
@@ -1150,18 +1178,40 @@ pub(crate) fn apply_enumeration_result(
     }
 }
 
-fn refresh_audio_devices(
+async fn refresh_audio_devices(
     snapshot: &Arc<RwLock<AppSnapshot>>,
     ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
 ) {
-    let playback = match enumerate_playback_devices() {
+    let join_result = tokio::task::spawn_blocking(|| {
+        let _com_guard = match ComMtaGuard::enter_mta() {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to enter COM MTA on audio enumeration blocking thread");
+                None
+            }
+        };
+        let playback = enumerate_playback_devices();
+        let mics = enumerate_microphone_devices();
+        (playback, mics)
+    })
+    .await;
+
+    let (playback_res, mics_res) = match join_result {
+        Ok(res) => res,
+        Err(err) => {
+            tracing::error!(error = %err, "Audio device enumeration blocking task failed");
+            return;
+        }
+    };
+
+    let playback = match playback_res {
         Ok(list) => list,
         Err(err) => {
             tracing::warn!(error = %err, "Failed to enumerate WASAPI playback devices");
             Vec::new()
         }
     };
-    let mics = match enumerate_microphone_devices() {
+    let mics = match mics_res {
         Ok(list) => list,
         Err(err) => {
             tracing::warn!(error = %err, "Failed to enumerate WASAPI microphone devices");
