@@ -68,6 +68,12 @@ impl UniversalRecorderApp {
                     Ok(guard) => guard,
                     Err(err) => {
                         tracing::error!(error = %err, "Failed to enter COM MTA on worker thread");
+                        if let Ok(mut guard) = worker_snapshot.write() {
+                            guard.probe_in_flight = false;
+                            guard.status_banner =
+                                Some(format!("Worker COM initialization failed: {err}"));
+                        }
+                        notify_ui(&ui_ctx_slot);
                         return;
                     }
                 };
@@ -79,6 +85,12 @@ impl UniversalRecorderApp {
                     Ok(rt) => rt,
                     Err(err) => {
                         tracing::error!(error = %err, "Failed to build Tokio current-thread runtime");
+                        if let Ok(mut guard) = worker_snapshot.write() {
+                            guard.probe_in_flight = false;
+                            guard.status_banner =
+                                Some(format!("Worker runtime initialization failed: {err}"));
+                        }
+                        notify_ui(&ui_ctx_slot);
                         return;
                     }
                 };
@@ -129,12 +141,15 @@ impl UniversalRecorderApp {
                     }
                 }
                 UiAction::ReprobeFfmpeg => {
-                    if let Ok(mut guard) = self.snapshot.write() {
-                        guard.probe_in_flight = true;
-                    }
                     let cmd = Self::translate_action(UiAction::ReprobeFfmpeg);
-                    if self.cmd_tx.try_send(cmd).is_err() {
-                        tracing::warn!("Coordinator command channel full or disconnected; dropping ReprobeFfmpeg");
+                    if self.cmd_tx.try_send(cmd).is_ok() {
+                        if let Ok(mut guard) = self.snapshot.write() {
+                            guard.probe_in_flight = true;
+                        }
+                    } else {
+                        tracing::warn!(
+                            "Coordinator command channel full or disconnected; dropping ReprobeFfmpeg"
+                        );
                     }
                 }
                 UiAction::ValidateOutputDir(dir) => {
