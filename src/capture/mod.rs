@@ -1,6 +1,7 @@
 pub mod backend;
 pub mod display_capture;
 pub mod enumeration;
+pub mod minimized_capture;
 pub mod preview;
 pub mod window_capture;
 
