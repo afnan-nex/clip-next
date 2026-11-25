@@ -415,6 +415,31 @@ fn run_wgc_monitor_fallback(
         Ok(())
     }))?;
 
+    struct WgcFallbackTeardown<'a> {
+        frame_pool: &'a Direct3D11CaptureFramePool,
+        item: &'a GraphicsCaptureItem,
+        session: &'a GraphicsCaptureSession,
+        frame_token: i64,
+        closed_token: i64,
+    }
+
+    impl Drop for WgcFallbackTeardown<'_> {
+        fn drop(&mut self) {
+            let _ = self.frame_pool.RemoveFrameArrived(self.frame_token);
+            let _ = self.item.RemoveClosed(self.closed_token);
+            let _ = self.session.Close();
+            let _ = self.frame_pool.Close();
+        }
+    }
+
+    let _teardown = WgcFallbackTeardown {
+        frame_pool: &frame_pool,
+        item: &item,
+        session: &session,
+        frame_token,
+        closed_token,
+    };
+
     session.StartCapture()?;
     if let Some(tx) = status_tx {
         let _ = tx.try_send(CaptureStatus::Active);
@@ -429,25 +454,40 @@ fn run_wgc_monitor_fallback(
         }
 
         while let Ok(frame) = frame_pool.TryGetNextFrame() {
-            let content_size = frame.ContentSize()?;
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+
+            let Ok(content_size) = frame.ContentSize() else {
+                continue;
+            };
             if content_size.Width <= 0 || content_size.Height <= 0 {
                 continue;
             }
 
             if content_size.Width != pool_size.Width || content_size.Height != pool_size.Height {
-                pool_size = content_size;
-                staging_cache = None;
-                let _ = frame_pool.Recreate(
+                if let Err(err) = frame_pool.Recreate(
                     &winrt_device,
                     DirectXPixelFormat::B8G8R8A8UIntNormalized,
                     2,
-                    pool_size,
-                );
+                    content_size,
+                ) {
+                    tracing::debug!(?err, "display fallback frame_pool.Recreate failed");
+                } else {
+                    pool_size = content_size;
+                    staging_cache = None;
+                }
             }
 
-            let surface = frame.Surface()?;
-            let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
-            let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
+            let Ok(surface) = frame.Surface() else {
+                continue;
+            };
+            let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() else {
+                continue;
+            };
+            let Ok(texture) = (unsafe { access.GetInterface::<ID3D11Texture2D>() }) else {
+                continue;
+            };
             if let Ok(bgra) = copy_texture_to_bgra(
                 &d3d_device,
                 &d3d_context,
@@ -467,10 +507,7 @@ fn run_wgc_monitor_fallback(
         }
     }
 
-    let _ = frame_pool.RemoveFrameArrived(frame_token);
-    let _ = item.RemoveClosed(closed_token);
-    let _ = session.Close();
-    let _ = frame_pool.Close();
+    drop(_teardown);
 
     if item_closed.load(Ordering::Acquire)
         && let Some(tx) = status_tx
