@@ -347,7 +347,7 @@ mod tests {
         let out = normalize_bgra_frame(&smaller, 4, 4, &mut scratch);
         assert_eq!(out.len(), 4 * 4 * 4);
         assert_eq!(out[0], 0); // top-left border
-        let center_idx = (1 * 4 + 1) * 4;
+        let center_idx = (4 + 1) * 4;
         assert_eq!(out[center_idx], 0xEF);
     }
 }

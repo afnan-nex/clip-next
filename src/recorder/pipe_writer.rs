@@ -315,10 +315,10 @@ impl NamedPipeVideoWriter {
     pub async fn stop(&mut self) -> PipeStopReport {
         self.queue.close();
 
-        if let Some(handle) = self.writer_task.take() {
-            if let Ok(Err(err)) = handle.await {
-                tracing::warn!(pipe = %self.pipe_name, error = %err, "pipe writer loop ended with error");
-            }
+        if let Some(handle) = self.writer_task.take()
+            && let Ok(Err(err)) = handle.await
+        {
+            tracing::warn!(pipe = %self.pipe_name, error = %err, "pipe writer loop ended with error");
         }
 
         let mut timed_out = false;
@@ -407,10 +407,8 @@ fn parse_progress_line(line: &str, progress: &Arc<Mutex<PipeProgress>>) {
                 guard.total_size_bytes = v;
             }
         }
-        "progress" => {
-            if value.trim() == "end" {
-                guard.ended = true;
-            }
+        "progress" if value.trim() == "end" => {
+            guard.ended = true;
         }
         _ => {}
     }

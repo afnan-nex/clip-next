@@ -76,7 +76,7 @@ async fn bundled_ffmpeg_named_pipe_bgra_records_playable_mp4() {
         let now_hns = start_hns + i * interval_hns;
         if i % 3 == 0 {
             let mut bgra = vec![0u8; (src_w * src_h * 4) as usize];
-            for px in bgra.chunks_exact_mut(4) {
+            for px in bgra.as_chunks_mut::<4>().0 {
                 px[0] = ((i * 17) % 255) as u8; // B
                 px[1] = 120; // G
                 px[2] = 200; // R
