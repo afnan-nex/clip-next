@@ -192,6 +192,7 @@ async fn run_ffprobe_json(
 
     let mut cmd = Command::new(ffprobe_exe);
     cmd.args(args)
+        .arg("-i")
         .arg(input_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
