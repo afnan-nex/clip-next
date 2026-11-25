@@ -85,12 +85,13 @@ pub fn format_bytes(bytes: u64) -> String {
 pub fn render_active_view(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
+    current_view: NavView,
     snapshot: &AppSnapshot,
     settings: &mut AppSettings,
 ) -> Vec<UiAction> {
     let mut actions = Vec::new();
 
-    egui::CentralPanel::default().show(ui, |ui| match snapshot.current_view {
+    egui::CentralPanel::default().show(ui, |ui| match current_view {
         NavView::Dashboard => {
             actions.extend(dashboard::render(ui, snapshot, settings));
         }

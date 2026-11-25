@@ -21,6 +21,7 @@ pub(crate) enum CoordinatorCommand {
 pub struct UniversalRecorderApp {
     cmd_tx: Sender<CoordinatorCommand>,
     snapshot: Arc<RwLock<AppSnapshot>>,
+    current_view: NavView,
     settings: AppSettings,
     pending_save: Option<Box<AppSettings>>,
     cancel_token: CancellationToken,
@@ -108,6 +109,7 @@ impl UniversalRecorderApp {
         Ok(Self {
             cmd_tx,
             snapshot,
+            current_view: NavView::Dashboard,
             settings,
             pending_save: None,
             cancel_token,
@@ -115,15 +117,15 @@ impl UniversalRecorderApp {
         })
     }
 
-    /// Translate a single `UiAction` into the corresponding `CoordinatorCommand`.
-    pub(crate) fn translate_action(action: UiAction) -> CoordinatorCommand {
+    /// Translate a `UiAction` into a worker `CoordinatorCommand`, if the action requires worker execution.
+    pub(crate) fn translate_action(action: UiAction) -> Option<CoordinatorCommand> {
         match action {
-            UiAction::ReprobeFfmpeg => CoordinatorCommand::Ui(UiCommand::ReprobeFfmpeg),
+            UiAction::ReprobeFfmpeg => Some(CoordinatorCommand::Ui(UiCommand::ReprobeFfmpeg)),
             UiAction::ValidateOutputDir(dir) => {
-                CoordinatorCommand::Ui(UiCommand::ValidateOutputDir(dir))
+                Some(CoordinatorCommand::Ui(UiCommand::ValidateOutputDir(dir)))
             }
-            UiAction::SaveSettings(settings) => CoordinatorCommand::SaveSettings(settings),
-            UiAction::SelectView(view) => CoordinatorCommand::Ui(UiCommand::SelectView(view)),
+            UiAction::SaveSettings(settings) => Some(CoordinatorCommand::SaveSettings(settings)),
+            UiAction::SelectView(_) => None,
         }
     }
 
@@ -132,29 +134,25 @@ impl UniversalRecorderApp {
         for action in actions {
             match action {
                 UiAction::SelectView(view) => {
-                    if let Ok(mut guard) = self.snapshot.write() {
-                        guard.current_view = view;
-                    }
-                    let cmd = Self::translate_action(UiAction::SelectView(view));
-                    if self.cmd_tx.try_send(cmd).is_err() {
-                        tracing::warn!("Coordinator command channel full or disconnected; dropping SelectView");
-                    }
+                    self.current_view = view;
                 }
                 UiAction::ReprobeFfmpeg => {
-                    let cmd = Self::translate_action(UiAction::ReprobeFfmpeg);
-                    if self.cmd_tx.try_send(cmd).is_ok() {
-                        if let Ok(mut guard) = self.snapshot.write() {
-                            guard.probe_in_flight = true;
+                    if let Some(cmd) = Self::translate_action(UiAction::ReprobeFfmpeg) {
+                        if self.cmd_tx.try_send(cmd).is_ok() {
+                            if let Ok(mut guard) = self.snapshot.write() {
+                                guard.probe_in_flight = true;
+                            }
+                        } else {
+                            tracing::warn!(
+                                "Coordinator command channel full or disconnected; dropping ReprobeFfmpeg"
+                            );
                         }
-                    } else {
-                        tracing::warn!(
-                            "Coordinator command channel full or disconnected; dropping ReprobeFfmpeg"
-                        );
                     }
                 }
                 UiAction::ValidateOutputDir(dir) => {
-                    let cmd = Self::translate_action(UiAction::ValidateOutputDir(dir));
-                    if self.cmd_tx.try_send(cmd).is_err() {
+                    if let Some(cmd) = Self::translate_action(UiAction::ValidateOutputDir(dir))
+                        && self.cmd_tx.try_send(cmd).is_err()
+                    {
                         tracing::warn!("Coordinator command channel full or disconnected; dropping ValidateOutputDir");
                     }
                 }
@@ -207,12 +205,12 @@ impl eframe::App for UniversalRecorderApp {
         self.flush_pending_save(&ctx);
 
         let snapshot = self.snapshot_clone();
-        let mut current_view = snapshot.current_view;
 
-        let mut actions = ui::render_sidebar(ui, &mut current_view);
+        let mut actions = ui::render_sidebar(ui, &mut self.current_view);
         actions.extend(ui::render_active_view(
             ui,
             &ctx,
+            self.current_view,
             &snapshot,
             &mut self.settings,
         ));
@@ -277,10 +275,8 @@ async fn run_coordinator_loop(
                 tracing::debug!("MTA coordinator shutting down");
                 break;
             }
-            CoordinatorCommand::Ui(UiCommand::SelectView(view)) => {
-                if let Ok(mut guard) = snapshot.write() {
-                    guard.current_view = view;
-                }
+            CoordinatorCommand::Ui(UiCommand::SelectView(_)) => {
+                // Navigation state is owned solely by the UI thread.
             }
             CoordinatorCommand::Ui(UiCommand::ValidateOutputDir(dir)) => {
                 run_disk_validation(&dir, &snapshot, &ui_ctx_slot);
@@ -454,32 +450,30 @@ mod tests {
         let mut settings = AppSettings::default();
         settings.general.theme = crate::utils::ThemeMode::Light;
 
+        assert!(UniversalRecorderApp::translate_action(UiAction::SelectView(NavView::Settings)).is_none());
+
         let actions = vec![
-            UiAction::SelectView(NavView::Settings),
             UiAction::ReprobeFfmpeg,
             UiAction::ValidateOutputDir(dir.clone()),
             UiAction::SaveSettings(Box::new(settings.clone())),
         ];
 
         for action in actions {
-            tx.try_send(UniversalRecorderApp::translate_action(action))
-                .expect("send translated command");
+            let cmd = UniversalRecorderApp::translate_action(action)
+                .expect("worker action must translate to CoordinatorCommand");
+            tx.try_send(cmd).expect("send translated command");
         }
 
         assert_eq!(
             rx.try_recv().expect("recv 1"),
-            CoordinatorCommand::Ui(UiCommand::SelectView(NavView::Settings))
-        );
-        assert_eq!(
-            rx.try_recv().expect("recv 2"),
             CoordinatorCommand::Ui(UiCommand::ReprobeFfmpeg)
         );
         assert_eq!(
-            rx.try_recv().expect("recv 3"),
+            rx.try_recv().expect("recv 2"),
             CoordinatorCommand::Ui(UiCommand::ValidateOutputDir(dir))
         );
         assert_eq!(
-            rx.try_recv().expect("recv 4"),
+            rx.try_recv().expect("recv 3"),
             CoordinatorCommand::SaveSettings(Box::new(settings))
         );
     }
