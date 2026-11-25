@@ -227,6 +227,7 @@ fn is_cargo_target_dir(exe_dir: &Path) -> bool {
             n.eq_ignore_ascii_case("debug")
                 || n.eq_ignore_ascii_case("release")
                 || n.eq_ignore_ascii_case("deps")
+                || n.eq_ignore_ascii_case("out")
         });
     has_target_component && leaf_is_build_profile
 }

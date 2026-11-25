@@ -1,0 +1,424 @@
+use std::collections::VecDeque;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+use tokio::process::{Child, Command};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const PIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const FFMPEG_STOP_GRACE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_STDERR_LINES: usize = 64;
+
+static NEXT_PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Live progress counters parsed from FFmpeg `-progress pipe:1`.
+#[derive(Debug, Clone, Default)]
+pub struct PipeProgress {
+    pub out_time_us: u64,
+    pub encoded_fps: f32,
+    pub total_size_bytes: u64,
+    pub ended: bool,
+}
+
+/// Summary returned when the named-pipe writer and FFmpeg process finish.
+#[derive(Debug, Clone)]
+pub struct PipeStopReport {
+    pub exit_code: Option<i32>,
+    pub success: bool,
+    pub frames_written: u64,
+    pub bytes_written: u64,
+    pub dropped_frames: u64,
+    pub timed_out: bool,
+    pub stderr_tail: Vec<String>,
+}
+
+/// Bounded drop-oldest queue feeding raw BGRA frames from the pacer to the async pipe writer.
+#[derive(Debug, Clone)]
+pub struct BoundedPipeQueue {
+    capacity: usize,
+    inner: Arc<Mutex<QueueState>>,
+    notify: Arc<Notify>,
+    dropped_frames: Arc<AtomicU64>,
+    closed: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Default)]
+struct QueueState {
+    frames: VecDeque<Vec<u8>>,
+}
+
+impl BoundedPipeQueue {
+    /// Creates a bounded drop-oldest queue with capacity clamped to `2..=16`.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            capacity: limit.clamp(2, 16),
+            inner: Arc::new(Mutex::new(QueueState::default())),
+            notify: Arc::new(Notify::new()),
+            dropped_frames: Arc::new(AtomicU64::new(0)),
+            closed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Push a frame into the bounded queue, dropping the oldest frame if full (`T-04-03`).
+    pub fn push_drop_oldest(&self, frame: Vec<u8>) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Ok(mut guard) = self.inner.lock() {
+            if guard.frames.len() >= self.capacity {
+                guard.frames.pop_front();
+                self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+            }
+            guard.frames.push_back(frame);
+            self.notify.notify_one();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Closes the queue so the writer drains remaining frames and closes the pipe EOF.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    /// Total frames dropped due to pipe backpressure.
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames.load(Ordering::Relaxed)
+    }
+
+    async fn pop_next(&self) -> Option<Vec<u8>> {
+        loop {
+            {
+                let mut guard = self.inner.lock().ok()?;
+                if let Some(frame) = guard.frames.pop_front() {
+                    return Some(frame);
+                }
+                if self.closed.load(Ordering::Acquire) {
+                    return None;
+                }
+            }
+            self.notify.notified().await;
+        }
+    }
+}
+
+/// Dedicated overlapped Windows named-pipe writer streaming raw BGRA frames to bundled `ffmpeg.exe`.
+pub struct NamedPipeVideoWriter {
+    pipe_name: String,
+    queue: BoundedPipeQueue,
+    progress: Arc<Mutex<PipeProgress>>,
+    stderr_lines: Arc<Mutex<VecDeque<String>>>,
+    frames_written: Arc<AtomicU64>,
+    bytes_written: Arc<AtomicU64>,
+    writer_task: Option<JoinHandle<Result<(), String>>>,
+    stdout_task: Option<JoinHandle<()>>,
+    stderr_task: Option<JoinHandle<()>>,
+    child: Option<Child>,
+}
+
+impl NamedPipeVideoWriter {
+    /// Creates `\\.\pipe\ur_video_<pid>_<seq>`, spawns bundled `ffmpeg.exe`, drains
+    /// `stdout`/`stderr`, and connects the pipe with a 5s startup timeout (`T-04-01`, `T-04-02`).
+    pub async fn start(
+        ffmpeg_exe: &Path,
+        pipe_w: u32,
+        pipe_h: u32,
+        fps: u32,
+        frame_queue_limit: usize,
+        output_args: Vec<String>,
+    ) -> Result<Self, String> {
+        let seq = NEXT_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pipe_name = format!(r"\\.\pipe\ur_video_{}_{}", std::process::id(), seq);
+
+        let frame_bytes = (pipe_w as usize)
+            .saturating_mul(pipe_h as usize)
+            .saturating_mul(4);
+        let out_buffer = (frame_bytes.saturating_mul(4)).clamp(1024 * 1024, 16 * 1024 * 1024) as u32;
+
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .access_inbound(false)
+            .access_outbound(true)
+            .out_buffer_size(out_buffer)
+            .create(&pipe_name)
+            .map_err(|err| format!("Failed to create named pipe {pipe_name}: {err}"))?;
+
+        let mut args: Vec<String> = vec![
+            "-hide_banner".to_owned(),
+            "-y".to_owned(),
+            "-progress".to_owned(),
+            "pipe:1".to_owned(),
+            "-nostats".to_owned(),
+            "-f".to_owned(),
+            "rawvideo".to_owned(),
+            "-pix_fmt".to_owned(),
+            "bgra".to_owned(),
+            "-s".to_owned(),
+            format!("{pipe_w}x{pipe_h}"),
+            "-r".to_owned(),
+            fps.to_string(),
+            "-i".to_owned(),
+            pipe_name.clone(),
+            "-colorspace".to_owned(),
+            "bt709".to_owned(),
+            "-color_primaries".to_owned(),
+            "bt709".to_owned(),
+            "-color_trc".to_owned(),
+            "bt709".to_owned(),
+            "-color_range".to_owned(),
+            "tv".to_owned(),
+        ];
+        args.extend(output_args);
+
+        let mut child = Command::new(ffmpeg_exe)
+            .args(&args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|err| format!("Failed to spawn ffmpeg.exe ({}): {err}", ffmpeg_exe.display()))?;
+
+        let progress = Arc::new(Mutex::new(PipeProgress::default()));
+        let stderr_lines = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
+
+        let stdout_task = child.stdout.take().map(|stdout| {
+            let progress_ref = Arc::clone(&progress);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    parse_progress_line(&line, &progress_ref);
+                }
+            })
+        });
+
+        let stderr_task = child.stderr.take().map(|stderr| {
+            let stderr_ref = Arc::clone(&stderr_lines);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Ok(mut guard) = stderr_ref.lock() {
+                        if guard.len() >= MAX_STDERR_LINES {
+                            guard.pop_front();
+                        }
+                        guard.push_back(line);
+                    }
+                }
+            })
+        });
+
+        // Race pipe connection against early FFmpeg exit and startup timeout so we never deadlock.
+        let connect_result = tokio::select! {
+            res = tokio::time::timeout(PIPE_CONNECT_TIMEOUT, server.connect()) => {
+                match res {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(err)) => Err(format!("Named pipe connect failed: {err}")),
+                    Err(_) => Err("Timed out waiting 5s for ffmpeg.exe to open video pipe".to_owned()),
+                }
+            }
+            status = child.wait() => {
+                let code = status.ok().and_then(|s| s.code());
+                Err(format!("ffmpeg.exe exited early during startup (exit code {code:?})"))
+            }
+        };
+
+        if let Err(err) = connect_result {
+            let _ = child.kill().await;
+            if let Some(t) = stdout_task {
+                let _ = t.await;
+            }
+            if let Some(t) = stderr_task {
+                let _ = t.await;
+            }
+            let tail = snapshot_stderr(&stderr_lines);
+            let tail_msg = if tail.is_empty() {
+                String::new()
+            } else {
+                format!(" | stderr: {}", tail.join(" | "))
+            };
+            return Err(format!("{err}{tail_msg}"));
+        }
+
+        let queue = BoundedPipeQueue::new(frame_queue_limit);
+        let frames_written = Arc::new(AtomicU64::new(0));
+        let bytes_written = Arc::new(AtomicU64::new(0));
+
+        let writer_queue = queue.clone();
+        let writer_frames = Arc::clone(&frames_written);
+        let writer_bytes = Arc::clone(&bytes_written);
+        let writer_task = tokio::spawn(async move {
+            run_pipe_writer_loop(server, writer_queue, writer_frames, writer_bytes).await
+        });
+
+        Ok(Self {
+            pipe_name,
+            queue,
+            progress,
+            stderr_lines,
+            frames_written,
+            bytes_written,
+            writer_task: Some(writer_task),
+            stdout_task,
+            stderr_task,
+            child: Some(child),
+        })
+    }
+
+    /// Pipe path (`\\.\pipe\ur_video_<pid>_<seq>`).
+    pub fn pipe_name(&self) -> &str {
+        &self.pipe_name
+    }
+
+    /// Cloneable bounded drop-oldest queue handle for the pacer thread.
+    pub fn queue(&self) -> BoundedPipeQueue {
+        self.queue.clone()
+    }
+
+    /// Snapshot of latest FFmpeg `-progress` counters.
+    pub fn progress_snapshot(&self) -> PipeProgress {
+        self.progress
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Total bytes written to the named pipe.
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written.load(Ordering::Relaxed)
+    }
+
+    /// Total frames dropped in the bounded queue.
+    pub fn dropped_frames(&self) -> u64 {
+        self.queue.dropped_frames()
+    }
+
+    /// Checks whether FFmpeg has exited unexpectedly while still recording.
+    pub fn try_poll_exit(&mut self) -> Option<Option<i32>> {
+        let child = self.child.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(status)) => Some(status.code()),
+            _ => None,
+        }
+    }
+
+    /// Closes the pipe cleanly (EOF), awaits FFmpeg exit up to 15s grace timeout, and returns report.
+    pub async fn stop(&mut self) -> PipeStopReport {
+        self.queue.close();
+
+        if let Some(handle) = self.writer_task.take() {
+            if let Ok(Err(err)) = handle.await {
+                tracing::warn!(pipe = %self.pipe_name, error = %err, "pipe writer loop ended with error");
+            }
+        }
+
+        let mut timed_out = false;
+        let mut exit_code = None;
+        let mut success = false;
+
+        if let Some(mut child) = self.child.take() {
+            match tokio::time::timeout(FFMPEG_STOP_GRACE_TIMEOUT, child.wait()).await {
+                Ok(Ok(status)) => {
+                    exit_code = status.code();
+                    success = status.success();
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "failed waiting for ffmpeg.exe exit");
+                }
+                Err(_) => {
+                    timed_out = true;
+                    tracing::warn!("ffmpeg.exe did not exit within 15s grace timeout; killing");
+                    let _ = child.kill().await;
+                    if let Ok(status) = child.wait().await {
+                        exit_code = status.code();
+                    }
+                }
+            }
+        }
+
+        if let Some(t) = self.stdout_task.take() {
+            let _ = t.await;
+        }
+        if let Some(t) = self.stderr_task.take() {
+            let _ = t.await;
+        }
+
+        PipeStopReport {
+            exit_code,
+            success,
+            frames_written: self.frames_written.load(Ordering::Relaxed),
+            bytes_written: self.bytes_written.load(Ordering::Relaxed),
+            dropped_frames: self.queue.dropped_frames(),
+            timed_out,
+            stderr_tail: snapshot_stderr(&self.stderr_lines),
+        }
+    }
+}
+
+async fn run_pipe_writer_loop(
+    mut server: NamedPipeServer,
+    queue: BoundedPipeQueue,
+    frames_written: Arc<AtomicU64>,
+    bytes_written: Arc<AtomicU64>,
+) -> Result<(), String> {
+    while let Some(frame) = queue.pop_next().await {
+        server
+            .write_all(&frame)
+            .await
+            .map_err(|err| format!("Named pipe write_all failed: {err}"))?;
+        frames_written.fetch_add(1, Ordering::Relaxed);
+        bytes_written.fetch_add(frame.len() as u64, Ordering::Relaxed);
+    }
+
+    let _ = server.flush().await;
+    drop(server);
+    Ok(())
+}
+
+fn parse_progress_line(line: &str, progress: &Arc<Mutex<PipeProgress>>) {
+    let Some((key, value)) = line.split_once('=') else {
+        return;
+    };
+    let Ok(mut guard) = progress.lock() else {
+        return;
+    };
+    match key.trim() {
+        "out_time_us" => {
+            if let Ok(v) = value.trim().parse::<u64>() {
+                guard.out_time_us = v;
+            }
+        }
+        "fps" => {
+            if let Ok(v) = value.trim().parse::<f32>() {
+                guard.encoded_fps = v;
+            }
+        }
+        "total_size" => {
+            if let Ok(v) = value.trim().parse::<u64>() {
+                guard.total_size_bytes = v;
+            }
+        }
+        "progress" => {
+            if value.trim() == "end" {
+                guard.ended = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn snapshot_stderr(stderr_lines: &Arc<Mutex<VecDeque<String>>>) -> Vec<String> {
+    stderr_lines
+        .lock()
+        .map(|g| g.iter().cloned().collect())
+        .unwrap_or_default()
+}
