@@ -167,7 +167,16 @@ Plans:
   2. Dashboard and Recording views show selected source, live preview, compatibility status, audio devices/meters, output format/destination, Start/Pause/Stop controls, timer, live/dropped FPS, captured resolution, growing file size, and available disk space.
   3. User can browse Recording History and run Open file, Open containing folder, Play recording, Compress (pre-populating the Compression view), Rename, and Delete (with confirmation), handling moved or missing files cleanly.
   4. User can toggle Dark and Light themes, invoke keyboard shortcuts, and open native file/folder pickers with zero remote assets or CDNs.
-**Plans**: TBD
+**Plans:** 3 plans
+
+Plans:
+**Wave 1**
+- [ ] 07-01-PLAN.md — Safe Win32 shell/Explorer helpers, HistoryStore rename/remove/relink, and live .part file_size_bytes + resolution telemetry
+- [ ] 07-03-PLAN.md — Complete Recording History view, full Settings view, and live Dashboard/Recording telemetry
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 07-02-PLAN.md — Coordinator History/Shell/Logs handlers, AppSnapshot.history_entries, live disk-space refresh, and guarded keyboard shortcuts
+
 **UI hint**: yes
 
 ### Phase 8: GPU Pipeline Optimization, Soak Verification & Standalone Packaging
@@ -194,5 +203,5 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8
 | 4. Video Recording Pipeline & Crash-Safe Muxing | 3/3 | Complete    | 2026-11-25 |
 | 5. Independent WASAPI Audio & A/V Synchronization | 4/4 | Complete    | 2026-11-25 |
 | 6. Target-Size Compression Engine & Recording History Metadata | 4/4 | Complete    | 2026-11-26 |
-| 7. Complete Native UI, Shortcuts & User Workflows | 0/TBD | Not started | - |
+| 7. Complete Native UI, Shortcuts & User Workflows | 0/3 | Not started | - |
 | 8. GPU Pipeline Optimization, Soak Verification & Standalone Packaging | 0/TBD | Not started | - |

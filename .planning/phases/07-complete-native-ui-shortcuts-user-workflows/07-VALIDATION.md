@@ -1,8 +1,8 @@
 ---
 phase: 7
 slug: complete-native-ui-shortcuts-user-workflows
-status: draft
-nyquist_compliant: false
+status: ready
+nyquist_compliant: true
 wave_0_complete: false
 created: 2026-11-26
 ---
@@ -38,9 +38,12 @@ created: 2026-11-26
 
 | Task ID | Plan | Wave | Requirement | Threat Ref | Secure Behavior | Test Type | Automated Command | File Exists | Status |
 |---------|------|------|-------------|------------|-----------------|-----------|-------------------|-------------|--------|
-| 07-01-01 | 01 | 1 | HIS-02 | T-07-01 | Placeholder | unit | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib storage` | ✅ existing | ⬜ pending |
-| 07-02-01 | 02 | 2 | UI-02, UI-03 | T-07-02 | Placeholder | unit | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib app` | ✅ existing | ⬜ pending |
-| 07-03-01 | 03 | 3 | HIS-02, UI-01, UI-02, UI-03 | T-07-03 | Placeholder | unit+lint | `C:\Users\Admin\.cargo\bin\cargo.exe test --all-targets -j 1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; C:\Users\Admin\.cargo\bin\cargo.exe clippy --all-targets -j 1 -- -D warnings` | ✅ existing | ⬜ pending |
+| 07-01-01 | 01 | 1 | HIS-02 | T-07-01, T-07-02, T-07-SC | `validate_safe_filename` rejects traversal/reserved names; `ShellExecuteW` & `explorer.exe /select,` avoid `cmd.exe /c` | unit | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib storage::shell::tests` | ❌ Wave 0 | ⬜ pending |
+| 07-01-02 | 01 | 1 | HIS-02, UI-02 | T-07-02, T-07-SC | `rename_entry` checks `!new_path.exists()` before `fs::rename`; `RecordingTelemetry` polls `.part` size off UI thread | unit | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib storage::history::tests; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; C:\Users\Admin\.cargo\bin\cargo.exe test --lib recorder::state::tests` | ✅ existing | ⬜ pending |
+| 07-02-01 | 02 | 2 | HIS-02, UI-01 | T-07-03 | History/Shell/Logs intents cross `UiAction`/`UiCommand` channel cleanly without UI-thread I/O | check | `C:\Users\Admin\.cargo\bin\cargo.exe check --lib` | ✅ existing | ⬜ pending |
+| 07-02-02 | 02 | 2 | HIS-02, UI-01, UI-02, UI-03 | T-07-03, T-07-04, T-07-SC | Shortcuts suppressed on `wants_keyboard_input()` (except `Esc`); shell/history/disk ops run on MTA coordinator | unit | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib app::tests` | ✅ existing | ⬜ pending |
+| 07-03-01 | 03 | 3 | HIS-02, UI-01, UI-03 | T-07-05, T-07-06 | History Delete confirmation modal separates file+entry vs entry-only; zero `windows` imports in `src/ui/*` | check | `C:\Users\Admin\.cargo\bin\cargo.exe check --lib` | ✅ existing | ⬜ pending |
+| 07-03-02 | 03 | 3 | HIS-02, UI-01, UI-02, UI-03 | T-07-06, T-07-SC | Zero `windows`/`wasapi` imports in `src/ui/*`; full test suite & Clippy pass with `-D warnings` | unit+lint | `C:\Users\Admin\.cargo\bin\cargo.exe test --all-targets -j 1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; C:\Users\Admin\.cargo\bin\cargo.exe clippy --all-targets -j 1 -- -D warnings` | ✅ existing | ⬜ pending |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
