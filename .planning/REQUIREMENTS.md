@@ -28,7 +28,7 @@ Requirements for initial production-ready Windows x64 release. Each maps to road
 - [x] **CAP-03**: Application attempts minimized-window capture for supported windows via WGC and timeout-sandboxed `PrintWindow(PW_RENDERFULLCONTENT)` compatibility probes without blocking the capture manager or using `BitBlt` as a fake minimized solution
 - [x] **CAP-04**: Application monitors incoming frame QPC timestamps and sampled pixel hashes/luma to detect frozen and black frames and accurately report the 6 capture statuses (`Available`, `Active`, `Limited`, `Frozen`, `Unsupported`, `Interrupted`)
 - [x] **CAP-05**: Application displays a live source/recording preview using a non-blocking single-slot reused GPU texture with an option to disable preview for low-resource systems
-- [ ] **CAP-06**: User can configure capture FPS (15, 24, 30, 60, or custom), original or custom resolution with aspect-ratio-preserving scaling, and cursor visibility
+- [x] **CAP-06**: User can configure capture FPS (15, 24, 30, 60, or custom), original or custom resolution with aspect-ratio-preserving scaling, and cursor visibility
 
 ### Audio Capture & Synchronization
 
@@ -41,10 +41,10 @@ Requirements for initial production-ready Windows x64 release. Each maps to road
 
 ### Recording Engine & Encoding
 
-- [ ] **REC-01**: Application manages recording through a 9-state lifecycle machine (`Idle`, `Initializing`, `Recording`, `Paused`, `Stopping`, `Finalizing`, `Completed`, `Failed`, `Recovering`) using bounded drop-oldest queues and a constant-frame-rate QPC pacer
-- [ ] **REC-02**: Application feeds raw video and independent PCM audio streams to bundled `ffmpeg.exe` over dedicated overlapped Windows named-pipe writer threads with continuous `stdout`/`stderr` draining and clean pipe-EOF finalization
-- [ ] **REC-03**: User can record in MP4 (H.264/H.265 + AAC) and MKV (H.264/H.265/AV1 + AAC/Opus) across 6 quality presets (`Very low`, `Low`, `Balanced`, `High`, `Very high`, `Custom`) with hardware encoder selection (`NVENC`, `Quick Sync`, `AMF`) and automatic offer/fallback to software (`libx264`/`libx265`) on hardware failure
-- [ ] **REC-04**: Application preserves temporary/MKV recordings on FFmpeg crash or unexpected failure, attempts safe MKV recovery, logs failures, and never silently overwrites existing recordings
+- [x] **REC-01**: Application manages recording through a 9-state lifecycle machine (`Idle`, `Initializing`, `Recording`, `Paused`, `Stopping`, `Finalizing`, `Completed`, `Failed`, `Recovering`) using bounded drop-oldest queues and a constant-frame-rate QPC pacer
+- [x] **REC-02**: Application feeds raw video and independent PCM audio streams to bundled `ffmpeg.exe` over dedicated overlapped Windows named-pipe writer threads with continuous `stdout`/`stderr` draining and clean pipe-EOF finalization
+- [x] **REC-03**: User can record in MP4 (H.264/H.265 + AAC) and MKV (H.264/H.265/AV1 + AAC/Opus) across 6 quality presets (`Very low`, `Low`, `Balanced`, `High`, `Very high`, `Custom`) with hardware encoder selection (`NVENC`, `Quick Sync`, `AMF`) and automatic offer/fallback to software (`libx264`/`libx265`) on hardware failure
+- [x] **REC-04**: Application preserves temporary/MKV recordings on FFmpeg crash or unexpected failure, attempts safe MKV recovery, logs failures, and never silently overwrites existing recordings
 - [ ] **REC-05**: Application optimizes high-resolution/60 FPS capture throughput via GPU-assisted BGRA→NV12 / downscaling where supported and sustains 30+ minute recordings without unbounded memory growth or A/V drift
 
 ### Target-Size Compression & History
@@ -112,17 +112,17 @@ Which phases cover which requirements. Updated during roadmap creation.
 | CAP-03 | Phase 3 | Complete |
 | CAP-04 | Phase 3 | Complete |
 | CAP-05 | Phase 3 | Complete |
-| CAP-06 | Phase 4 | Pending |
+| CAP-06 | Phase 4 | Complete |
 | AUD-01 | Phase 5 | Pending |
 | AUD-02 | Phase 5 | Pending |
 | AUD-03 | Phase 5 | Pending |
 | AUD-04 | Phase 5 | Pending |
 | AUD-05 | Phase 5 | Pending |
 | AUD-06 | Phase 5 | Pending |
-| REC-01 | Phase 4 | Pending |
-| REC-02 | Phase 4 | Pending |
-| REC-03 | Phase 4 | Pending |
-| REC-04 | Phase 4 | Pending |
+| REC-01 | Phase 4 | Complete |
+| REC-02 | Phase 4 | Complete |
+| REC-03 | Phase 4 | Complete |
+| REC-04 | Phase 4 | Complete |
 | REC-05 | Phase 8 | Pending |
 | CMP-01 | Phase 6 | Pending |
 | CMP-02 | Phase 6 | Pending |

@@ -21,7 +21,7 @@
     {
       "number": "4",
       "name": "Video Recording Pipeline & Crash-Safe Muxing",
-      "status": "pending"
+      "status": "complete"
     },
     {
       "number": "5",
@@ -46,8 +46,8 @@
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step",
-    "reason": "Phase 4 of 8 · 38% · executing"
+    "label": "Advance to the next step (plan phase 5)",
+    "reason": "Phase 5 of 8 — needs a plan"
   },
-  "updated_at": "2026-11-25T16:57:10.270Z"
+  "updated_at": "2026-11-25T17:35:31.921Z"
 }
