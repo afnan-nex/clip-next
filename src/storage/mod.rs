@@ -1,6 +1,7 @@
 pub mod config;
 pub mod history;
 pub mod paths;
+pub mod shell;
 
 pub use config::{
     AdvancedSettings, AppSettings, AudioSettings, CompressionSettings, GeneralSettings,
@@ -11,6 +12,7 @@ pub use paths::{
     AppPaths, DEFAULT_MIN_FREE_BYTES, StorageMode, available_disk_bytes, local_app_data_dir,
     validate_output_directory,
 };
+pub use shell::{shell_open_path, shell_reveal_in_explorer, validate_safe_filename};
 
 use std::path::PathBuf;
 
