@@ -1,8 +1,8 @@
 use std::sync::{Arc, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 
-use crossbeam_channel::{Receiver, Sender, bounded};
 use eframe::egui;
+use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio_util::sync::CancellationToken;
 
 use crate::encoder::discovery;
@@ -52,7 +52,7 @@ impl UniversalRecorderApp {
         settings: AppSettings,
         ui_ctx_slot: Arc<OnceLock<egui::Context>>,
     ) -> anyhow::Result<Self> {
-        let (cmd_tx, cmd_rx) = bounded::<CoordinatorCommand>(32);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<CoordinatorCommand>(32);
         let snapshot = Arc::new(RwLock::new(Self::initial_snapshot(&paths)));
         let cancel_token = CancellationToken::new();
 
@@ -168,10 +168,10 @@ impl eframe::App for UniversalRecorderApp {
 
 impl Drop for UniversalRecorderApp {
     fn drop(&mut self) {
+        self.cancel_token.cancel();
         let _ = self
             .cmd_tx
             .try_send(CoordinatorCommand::Ui(UiCommand::Shutdown));
-        self.cancel_token.cancel();
         if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
         }
@@ -181,7 +181,7 @@ impl Drop for UniversalRecorderApp {
 async fn run_coordinator_loop(
     paths: AppPaths,
     initial_settings: AppSettings,
-    cmd_rx: Receiver<CoordinatorCommand>,
+    mut cmd_rx: Receiver<CoordinatorCommand>,
     snapshot: Arc<RwLock<AppSnapshot>>,
     ui_ctx_slot: Arc<OnceLock<egui::Context>>,
     cancel_token: CancellationToken,
@@ -195,30 +195,40 @@ async fn run_coordinator_loop(
 
     // 2. Startup FFmpeg/FFprobe discovery & 1-frame 256x256 encoder probing
     if !cancel_token.is_cancelled() {
-        run_discovery_probe(&paths, &snapshot, &ui_ctx_slot).await;
+        run_discovery_probe(&paths, &snapshot, &ui_ctx_slot, &cancel_token).await;
     }
 
     // 3. Command loop on MTA worker
     loop {
-        if cancel_token.is_cancelled() {
-            tracing::debug!("MTA coordinator cancelled");
-            break;
-        }
+        let cmd = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                tracing::debug!("MTA coordinator cancelled");
+                break;
+            }
+            maybe_cmd = cmd_rx.recv() => match maybe_cmd {
+                Some(cmd) => cmd,
+                None => {
+                    tracing::debug!("MTA coordinator channel closed");
+                    break;
+                }
+            }
+        };
 
-        match cmd_rx.recv() {
-            Ok(CoordinatorCommand::Ui(UiCommand::Shutdown)) | Err(_) => {
+        match cmd {
+            CoordinatorCommand::Ui(UiCommand::Shutdown) => {
                 tracing::debug!("MTA coordinator shutting down");
                 break;
             }
-            Ok(CoordinatorCommand::Ui(UiCommand::SelectView(view))) => {
+            CoordinatorCommand::Ui(UiCommand::SelectView(view)) => {
                 if let Ok(mut guard) = snapshot.write() {
                     guard.current_view = view;
                 }
             }
-            Ok(CoordinatorCommand::Ui(UiCommand::ValidateOutputDir(dir))) => {
+            CoordinatorCommand::Ui(UiCommand::ValidateOutputDir(dir)) => {
                 run_disk_validation(&dir, &snapshot, &ui_ctx_slot);
             }
-            Ok(CoordinatorCommand::Ui(UiCommand::ReprobeFfmpeg)) => {
+            CoordinatorCommand::Ui(UiCommand::ReprobeFfmpeg) => {
                 {
                     if let Ok(mut guard) = snapshot.write() {
                         guard.probe_in_flight = true;
@@ -227,10 +237,10 @@ async fn run_coordinator_loop(
                     notify_ui(&ui_ctx_slot);
                 }
                 if !cancel_token.is_cancelled() {
-                    run_discovery_probe(&paths, &snapshot, &ui_ctx_slot).await;
+                    run_discovery_probe(&paths, &snapshot, &ui_ctx_slot, &cancel_token).await;
                 }
             }
-            Ok(CoordinatorCommand::SaveSettings(new_settings)) => {
+            CoordinatorCommand::SaveSettings(new_settings) => {
                 let settings_path = paths.config_dir().join("settings.json");
                 match storage::save_atomic(&settings_path, &new_settings) {
                     Ok(()) => {
@@ -301,8 +311,18 @@ async fn run_discovery_probe(
     paths: &AppPaths,
     snapshot: &Arc<RwLock<AppSnapshot>>,
     ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
+    cancel_token: &CancellationToken,
 ) {
-    let report = discovery::probe_startup(paths.ffmpeg_exe(), paths.ffprobe_exe()).await;
+    let Some(report) = discovery::probe_startup_with_cancel(
+        paths.ffmpeg_exe(),
+        paths.ffprobe_exe(),
+        cancel_token,
+    )
+    .await
+    else {
+        tracing::debug!("FFmpeg discovery probe cancelled");
+        return;
+    };
     let available_count = report
         .encoders
         .iter()
@@ -371,7 +391,7 @@ mod tests {
 
     #[test]
     fn ui_action_translates_to_coordinator_command_over_bounded_channel() {
-        let (tx, rx) = bounded::<CoordinatorCommand>(8);
+        let (tx, mut rx) = mpsc::channel::<CoordinatorCommand>(8);
 
         let dir = PathBuf::from(r"C:\Recordings");
         let mut settings = AppSettings::default();

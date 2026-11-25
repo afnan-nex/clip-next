@@ -31,7 +31,7 @@ windows = { version = "0.62.2", features = [
 ] }
 
 # Async subprocess orchestration & structured cancellation
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "process", "io-util", "sync", "time", "net"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "process", "io-util", "sync", "time", "net", "macros"] }
 tokio-util = "0.7.20"
 crossbeam-channel = "0.5.17"
 

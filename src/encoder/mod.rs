@@ -1,6 +1,8 @@
 pub mod discovery;
 
-pub use discovery::{CREATE_NO_WINDOW, PROBE_TIMEOUT, probe_binary_version, probe_startup};
+pub use discovery::{
+    CREATE_NO_WINDOW, PROBE_TIMEOUT, probe_binary_version, probe_startup, probe_startup_with_cancel,
+};
 
 use std::path::Path;
 

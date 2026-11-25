@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use tokio::process::Command;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use crate::utils::{DiscoveryError, DiscoveryReport, EncoderCapability, EncoderStatus};
 
@@ -326,10 +327,26 @@ async fn probe_single_candidate(
 ///
 /// Never consults system `PATH`. Reports honest runtime availability based on 1-frame null encodes.
 pub async fn probe_startup(ffmpeg_exe: &Path, ffprobe_exe: &Path) -> DiscoveryReport {
+    let cancel = CancellationToken::new();
+    probe_startup_with_cancel(ffmpeg_exe, ffprobe_exe, &cancel)
+        .await
+        .expect("uncancelled probe_startup_with_cancel must return Some")
+}
+
+/// Cancellable variant of [`probe_startup`] that aborts in-flight subprocesses via `kill_on_drop(true)`.
+pub async fn probe_startup_with_cancel(
+    ffmpeg_exe: &Path,
+    ffprobe_exe: &Path,
+    cancel: &CancellationToken,
+) -> Option<DiscoveryReport> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+
     let probed_at_utc = chrono::Utc::now().to_rfc3339();
 
     if !ffmpeg_exe.is_file() {
-        return DiscoveryReport {
+        return Some(DiscoveryReport {
             ffmpeg_path: ffmpeg_exe.to_path_buf(),
             ffprobe_path: ffprobe_exe.to_path_buf(),
             ffmpeg_version: None,
@@ -340,11 +357,11 @@ pub async fn probe_startup(ffmpeg_exe: &Path, ffprobe_exe: &Path) -> DiscoveryRe
                 "Bundled ffmpeg.exe missing at {}",
                 ffmpeg_exe.display()
             )),
-        };
+        });
     }
 
     if !ffprobe_exe.is_file() {
-        return DiscoveryReport {
+        return Some(DiscoveryReport {
             ffmpeg_path: ffmpeg_exe.to_path_buf(),
             ffprobe_path: ffprobe_exe.to_path_buf(),
             ffmpeg_version: None,
@@ -355,28 +372,21 @@ pub async fn probe_startup(ffmpeg_exe: &Path, ffprobe_exe: &Path) -> DiscoveryRe
                 "Bundled ffprobe.exe missing at {}",
                 ffprobe_exe.display()
             )),
-        };
+        });
     }
 
     let ffmpeg_exe_owned = ffmpeg_exe.to_path_buf();
     let ffprobe_exe_owned = ffprobe_exe.to_path_buf();
-    let ffmpeg_ver_task =
-        tokio::spawn(async move { probe_binary_version(&ffmpeg_exe_owned, PROBE_TIMEOUT).await });
-    let ffprobe_ver_task =
-        tokio::spawn(async move { probe_binary_version(&ffprobe_exe_owned, PROBE_TIMEOUT).await });
-
-    let ffmpeg_ver_res = ffmpeg_ver_task.await.unwrap_or_else(|err| {
-        Err(DiscoveryError::SpawnFailed {
-            binary: "ffmpeg.exe".to_string(),
-            source: std::io::Error::other(format!("version probe task panicked: {err}")),
-        })
-    });
-    let ffprobe_ver_res = ffprobe_ver_task.await.unwrap_or_else(|err| {
-        Err(DiscoveryError::SpawnFailed {
-            binary: "ffprobe.exe".to_string(),
-            source: std::io::Error::other(format!("version probe task panicked: {err}")),
-        })
-    });
+    let (ffmpeg_ver_res, ffprobe_ver_res) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return None,
+        res = async {
+            tokio::join!(
+                probe_binary_version(&ffmpeg_exe_owned, PROBE_TIMEOUT),
+                probe_binary_version(&ffprobe_exe_owned, PROBE_TIMEOUT),
+            )
+        } => res,
+    };
 
     let (ffmpeg_version, ffmpeg_err) = match ffmpeg_ver_res {
         Ok(ver) => (Some(ver), None),
@@ -394,7 +404,7 @@ pub async fn probe_startup(ffmpeg_exe: &Path, ffprobe_exe: &Path) -> DiscoveryRe
             (Some(fe), None) => Some(fe),
             _ => None,
         };
-        return DiscoveryReport {
+        return Some(DiscoveryReport {
             ffmpeg_path: ffmpeg_exe.to_path_buf(),
             ffprobe_path: ffprobe_exe.to_path_buf(),
             ffmpeg_version,
@@ -402,7 +412,7 @@ pub async fn probe_startup(ffmpeg_exe: &Path, ffprobe_exe: &Path) -> DiscoveryRe
             encoders: Vec::new(),
             probed_at_utc,
             fatal_error,
-        };
+        });
     }
 
     let mut join_set = JoinSet::new();
@@ -415,9 +425,19 @@ pub async fn probe_startup(ffmpeg_exe: &Path, ffprobe_exe: &Path) -> DiscoveryRe
     }
 
     let mut ordered: Vec<Option<EncoderCapability>> = vec![None; PROBE_CANDIDATES.len()];
-    while let Some(res) = join_set.join_next().await {
-        if let Ok((idx, cap)) = res {
-            ordered[idx] = Some(cap);
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                join_set.abort_all();
+                return None;
+            }
+            res = join_set.join_next() => res,
+        };
+        match next {
+            Some(Ok((idx, cap))) => ordered[idx] = Some(cap),
+            Some(Err(_)) => {}
+            None => break,
         }
     }
 
@@ -436,7 +456,7 @@ pub async fn probe_startup(ffmpeg_exe: &Path, ffprobe_exe: &Path) -> DiscoveryRe
         })
         .collect();
 
-    DiscoveryReport {
+    Some(DiscoveryReport {
         ffmpeg_path: ffmpeg_exe.to_path_buf(),
         ffprobe_path: ffprobe_exe.to_path_buf(),
         ffmpeg_version,
@@ -444,7 +464,7 @@ pub async fn probe_startup(ffmpeg_exe: &Path, ffprobe_exe: &Path) -> DiscoveryRe
         encoders,
         probed_at_utc,
         fatal_error: ffprobe_err,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -491,5 +511,19 @@ mod tests {
         let audio_args = build_audio_probe_args("libopus");
         assert_eq!(audio_args.len(), 12);
         assert!(audio_args.windows(2).any(|w| w == ["-c:a", "libopus"]));
+    }
+
+    #[tokio::test]
+    async fn probe_startup_with_cancel_returns_none_when_cancelled() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let report = probe_startup_with_cancel(
+            Path::new("nonexistent/ffmpeg.exe"),
+            Path::new("nonexistent/ffprobe.exe"),
+            &cancel,
+        )
+        .await;
+        assert!(report.is_none());
     }
 }
