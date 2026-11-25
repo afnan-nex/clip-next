@@ -232,3 +232,166 @@ pub fn preflight_output_disk(
     let with_headroom = required_bytes.saturating_add(64 * 1024 * 1024);
     storage::validate_output_directory(output_dir, with_headroom)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compression::{TargetAudioCodec, TargetSizeUnit, TargetVideoCodec};
+    use std::path::PathBuf;
+
+    fn sample_probe(has_audio: bool, size_bytes: u64, duration_secs: f64) -> MediaProbeSummary {
+        MediaProbeSummary {
+            path: PathBuf::from("input.mp4"),
+            format_name: "mp4".to_owned(),
+            size_bytes,
+            duration_secs,
+            width: 1920,
+            height: 1080,
+            video_codec: "h264".to_owned(),
+            r_frame_rate: 30.0,
+            avg_frame_rate: 30.0,
+            effective_fps: 30.0,
+            is_vfr: false,
+            has_audio,
+            audio_codec: has_audio.then(|| "aac".to_owned()),
+            source_audio_bitrate_bps: if has_audio { 128_000 } else { 0 },
+            source_video_bitrate_bps: Some(8_000_000),
+        }
+    }
+
+    fn base_request(mode: CompressionMode, container: TargetContainer) -> CompressionRequest {
+        CompressionRequest {
+            input_path: PathBuf::from("input.mp4"),
+            output_dir: std::env::temp_dir(),
+            mode,
+            container,
+            video_codec: TargetVideoCodec::H264,
+            audio_codec: TargetAudioCodec::Aac,
+            audio_bitrate_kbps: 128,
+        }
+    }
+
+    #[test]
+    fn target_size_computes_overhead_budgeted_bitrate_across_containers() {
+        let probe = sample_probe(true, 500_000_000, 100.0);
+        let target_bytes = TargetSizeUnit::Mb.to_bytes(50.0); // 50_000_000 bytes
+        assert_eq!(target_bytes, 50_000_000);
+        assert_eq!(TargetSizeUnit::Gb.to_bytes(1.0), 1_000_000_000);
+
+        // MP4: 0.8% + 2.0% = 2.8% overhead -> O = 1_400_000, V = 8*(48_600_000)/100 - 128_000 = 3_760_000 bps = 3760 kbps
+        let mp4_plan = calculate_bitrate_plan(
+            &probe,
+            &base_request(CompressionMode::TargetSize { target_bytes }, TargetContainer::Mp4),
+            2.0,
+        )
+        .unwrap();
+        assert!(mp4_plan.is_feasible);
+        assert_eq!(mp4_plan.target_video_bitrate_kbps, 3760);
+        assert_eq!(mp4_plan.overhead_bytes, 1_400_000);
+        assert!(mp4_plan.estimated_output_bytes <= target_bytes);
+
+        // MKV (0.6%) gives slightly higher video bitrate than WebM (1.0%)
+        let mkv_plan = calculate_bitrate_plan(
+            &probe,
+            &base_request(CompressionMode::TargetSize { target_bytes }, TargetContainer::Mkv),
+            2.0,
+        )
+        .unwrap();
+        let webm_plan = calculate_bitrate_plan(
+            &probe,
+            &base_request(CompressionMode::TargetSize { target_bytes }, TargetContainer::WebM),
+            2.0,
+        )
+        .unwrap();
+        assert!(mkv_plan.target_video_bitrate_kbps > mp4_plan.target_video_bitrate_kbps);
+        assert!(mp4_plan.target_video_bitrate_kbps > webm_plan.target_video_bitrate_kbps);
+    }
+
+    #[test]
+    fn reduce_by_percentage_derives_target_bytes_and_forces_zero_audio_when_absent() {
+        let probe = sample_probe(false, 100_000_000, 100.0);
+        let req = base_request(
+            CompressionMode::ReduceByPercentage { percent: 50.0 },
+            TargetContainer::Mp4,
+        );
+        let plan = calculate_bitrate_plan(&probe, &req, 2.0).unwrap();
+        assert!(plan.is_feasible);
+        assert_eq!(plan.target_bytes, Some(50_000_000));
+        assert_eq!(plan.audio_bitrate_kbps, 0);
+        // O = 50_000_000 * 0.028 = 1_400_000, V = 8*(48_600_000)/100 = 3888 kbps
+        assert_eq!(plan.target_video_bitrate_kbps, 3888);
+    }
+
+    #[test]
+    fn custom_bitrate_estimates_output_size_with_container_overhead() {
+        let probe = sample_probe(true, 200_000_000, 80.0);
+        let req = base_request(
+            CompressionMode::CustomBitrate {
+                video_bitrate_kbps: 2000,
+            },
+            TargetContainer::Mp4,
+        );
+        let plan = calculate_bitrate_plan(&probe, &req, 2.0).unwrap();
+        assert!(plan.is_feasible);
+        assert_eq!(plan.target_bytes, None);
+        assert_eq!(plan.target_video_bitrate_kbps, 2000);
+        // Raw = (2_000_000 + 128_000) * 80 / 8 = 21_280_000; / (1 - 0.008) = 21_451_613
+        assert!(plan.estimated_output_bytes >= 21_450_000 && plan.estimated_output_bytes <= 21_455_000);
+    }
+
+    #[test]
+    fn target_quality_produces_valid_plan_with_qualitative_label() {
+        let probe = sample_probe(true, 100_000_000, 60.0);
+        let req = base_request(CompressionMode::TargetQuality { crf: 22 }, TargetContainer::Mkv);
+        let plan = calculate_bitrate_plan(&probe, &req, 2.0).unwrap();
+        assert!(plan.is_feasible);
+        assert_eq!(plan.crf, Some(22));
+        assert_eq!(plan.target_bytes, None);
+        assert!(plan.quality_impact_label.contains("High quality"));
+    }
+
+    #[test]
+    fn feasibility_warnings_and_disk_preflight_work() {
+        // 1. Low bitrate warning (< 150 kbps) but still feasible
+        let probe = sample_probe(true, 100_000_000, 100.0);
+        let low_req = base_request(
+            CompressionMode::TargetSize {
+                target_bytes: 3_000_000,
+            },
+            TargetContainer::Mp4,
+        );
+        let low_plan = calculate_bitrate_plan(&probe, &low_req, 2.0).unwrap();
+        assert!(low_plan.is_feasible);
+        assert!(low_plan.target_video_bitrate_kbps < MIN_USABLE_VIDEO_BITRATE_KBPS);
+        assert!(low_plan.warnings.iter().any(|w| w.contains("150 kbps")));
+
+        // 2. Infeasible (V <= 0)
+        let tiny_req = base_request(
+            CompressionMode::TargetSize {
+                target_bytes: 500_000,
+            },
+            TargetContainer::Mp4,
+        );
+        let tiny_plan = calculate_bitrate_plan(&probe, &tiny_req, 2.0).unwrap();
+        assert!(!tiny_plan.is_feasible);
+        assert_eq!(tiny_plan.target_video_bitrate_kbps, 0);
+
+        // 3. Target >= source size warning
+        let larger_req = base_request(
+            CompressionMode::TargetSize {
+                target_bytes: 150_000_000,
+            },
+            TargetContainer::Mp4,
+        );
+        let larger_plan = calculate_bitrate_plan(&probe, &larger_req, 2.0).unwrap();
+        assert!(larger_plan.warnings.iter().any(|w| w.contains("already >= original")));
+
+        // 4. Disk preflight via GetDiskFreeSpaceExW
+        let temp_dir = std::env::temp_dir().join(format!("ur_disk_preflight_{}", std::process::id()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let disk_ok = preflight_output_disk(&temp_dir, 1_000_000).unwrap();
+        assert!(disk_ok.writable);
+        assert!(disk_ok.sufficient);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+}
