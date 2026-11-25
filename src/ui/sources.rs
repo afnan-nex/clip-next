@@ -251,7 +251,12 @@ pub fn render(
                                         } else {
                                             ui.add_space(16.0);
                                         }
-                                        if ui.selectable_label(is_selected, &win.title).clicked() {
+                                        let display_title = if win.title.trim().is_empty() {
+                                            "(Untitled)"
+                                        } else {
+                                            &win.title
+                                        };
+                                        if ui.selectable_label(is_selected, display_title).clicked() {
                                             actions.push(UiAction::SelectSource(
                                                 SelectedSource::Window((*win).clone()),
                                             ));
