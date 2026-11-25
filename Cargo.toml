@@ -63,6 +63,13 @@ anyhow = "1.0.105"
 thiserror = "2.0.21"
 chrono = { version = "0.4.45", features = ["serde"] }
 rfd = "0.18.0"
+bytemuck = "1.25.2"
+
+# Independent WASAPI audio capture, lock-free ring buffer, and resampling
+wasapi = "0.27.0"
+rubato = "5.1.0"
+audioadapter-buffers = "5.1.1"
+ringbuf = "0.6.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"

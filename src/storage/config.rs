@@ -11,7 +11,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::storage::paths::AppPaths;
-use crate::utils::{StorageError, ThemeMode};
+use crate::utils::{AudioOutputMode, StorageError, ThemeMode};
 
 /// General UI and startup behavior settings (`prd.txt` §13).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -73,6 +73,10 @@ pub struct AudioSettings {
     pub system_audio_device: String,
     pub separate_audio_tracks: bool,
     pub sample_rate: u32,
+    pub audio_output_mode: AudioOutputMode,
+    pub system_audio_muted: bool,
+    pub microphone_muted: bool,
+    pub microphone_gain_percent: u32,
 }
 
 impl Default for AudioSettings {
@@ -84,6 +88,41 @@ impl Default for AudioSettings {
             system_audio_device: "default".to_owned(),
             separate_audio_tracks: true,
             sample_rate: 48000,
+            audio_output_mode: AudioOutputMode::SeparateTracks,
+            system_audio_muted: false,
+            microphone_muted: false,
+            microphone_gain_percent: 100,
+        }
+    }
+}
+
+impl AudioSettings {
+    /// Validate and clamp untrusted config values (`T-05-01`).
+    pub fn clamp_validated(&mut self) {
+        self.microphone_gain_percent = self.microphone_gain_percent.min(200);
+        if self.sample_rate != 44100 && self.sample_rate != 48000 {
+            self.sample_rate = 48000;
+        }
+        if self.system_audio_device.trim().is_empty() {
+            self.system_audio_device = "default".to_owned();
+        }
+        if self.microphone_device.trim().is_empty() {
+            self.microphone_device = "default".to_owned();
+        }
+    }
+
+    /// Resolve effective output mode taking both `audio_output_mode` and enable flags into account.
+    pub fn effective_output_mode(&self) -> AudioOutputMode {
+        let want_sys = self.system_audio_enabled && self.audio_output_mode.uses_system();
+        let want_mic = self.microphone_enabled && self.audio_output_mode.uses_mic();
+        match (want_sys, want_mic) {
+            (true, true) => match self.audio_output_mode {
+                AudioOutputMode::Combined => AudioOutputMode::Combined,
+                _ => AudioOutputMode::SeparateTracks,
+            },
+            (true, false) => AudioOutputMode::SystemOnly,
+            (false, true) => AudioOutputMode::MicOnly,
+            (false, false) => AudioOutputMode::None,
         }
     }
 }
@@ -245,6 +284,7 @@ pub fn load_or_default_at(settings_path: &Path, default_output_dir: &Path) -> Ap
                 if parsed.recording.output_directory.as_os_str().is_empty() {
                     parsed.recording.output_directory = default_output_dir.to_path_buf();
                 }
+                parsed.audio.clamp_validated();
                 parsed
             }
             Err(parse_err) => {
@@ -398,5 +438,30 @@ mod tests {
         let rewritten = fs::read_to_string(&settings_path).expect("read rewritten settings");
         let reparsed: AppSettings = serde_json::from_str(&rewritten).expect("valid recovered json");
         assert_eq!(reparsed, recovered);
+    }
+
+    #[test]
+    fn audio_settings_clamping_and_effective_mode() {
+        let mut audio = AudioSettings {
+            microphone_gain_percent: 350,
+            sample_rate: 96000,
+            system_audio_device: "   ".to_owned(),
+            microphone_device: "".to_owned(),
+            ..Default::default()
+        };
+        audio.clamp_validated();
+        assert_eq!(audio.microphone_gain_percent, 200);
+        assert_eq!(audio.sample_rate, 48000);
+        assert_eq!(audio.system_audio_device, "default");
+        assert_eq!(audio.microphone_device, "default");
+
+        audio.audio_output_mode = AudioOutputMode::Combined;
+        assert_eq!(audio.effective_output_mode(), AudioOutputMode::Combined);
+
+        audio.microphone_enabled = false;
+        assert_eq!(audio.effective_output_mode(), AudioOutputMode::SystemOnly);
+
+        audio.system_audio_enabled = false;
+        assert_eq!(audio.effective_output_mode(), AudioOutputMode::None);
     }
 }

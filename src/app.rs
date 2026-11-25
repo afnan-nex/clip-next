@@ -70,6 +70,9 @@ impl UniversalRecorderApp {
             recording_notice: None,
             recovery_file_path: None,
             can_retry_software: false,
+            playback_devices: Vec::new(),
+            mic_devices: Vec::new(),
+            audio_telemetry: crate::utils::AudioTelemetrySnapshot::default(),
         }
     }
 
@@ -433,6 +436,10 @@ async fn run_coordinator_loop(
                 if !cancel_token.is_cancelled() {
                     run_source_enumeration(&snapshot, &ui_ctx_slot, &cancel_token).await;
                 }
+            }
+            CoordinatorCommand::Ui(UiCommand::RefreshAudioDevices) => {
+                // Audio device refresh wiring is completed in Wave 3.
+                tracing::debug!("RefreshAudioDevices command received");
             }
             CoordinatorCommand::Ui(UiCommand::SelectSource(source)) => {
                 if active_recording.is_some() {

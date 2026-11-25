@@ -248,6 +248,108 @@ pub struct PreviewFrame {
     pub rgba: Vec<u8>,
 }
 
+/// User-selectable audio output routing mode for recordings (`AUD-06`, `D-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioOutputMode {
+    Combined,
+    #[default]
+    SeparateTracks,
+    SystemOnly,
+    MicOnly,
+    None,
+}
+
+impl AudioOutputMode {
+    /// All 5 supported audio output modes in UI display order.
+    pub const ALL: [AudioOutputMode; 5] = [
+        AudioOutputMode::Combined,
+        AudioOutputMode::SeparateTracks,
+        AudioOutputMode::SystemOnly,
+        AudioOutputMode::MicOnly,
+        AudioOutputMode::None,
+    ];
+
+    /// Human-readable label for UI selectors and telemetry.
+    pub fn label(&self) -> &'static str {
+        match self {
+            AudioOutputMode::Combined => "Combined",
+            AudioOutputMode::SeparateTracks => "Separate tracks",
+            AudioOutputMode::SystemOnly => "System only",
+            AudioOutputMode::MicOnly => "Mic only",
+            AudioOutputMode::None => "None",
+        }
+    }
+
+    /// Whether this mode captures/muxes system playback audio.
+    pub fn uses_system(&self) -> bool {
+        matches!(
+            self,
+            AudioOutputMode::Combined | AudioOutputMode::SeparateTracks | AudioOutputMode::SystemOnly
+        )
+    }
+
+    /// Whether this mode captures/muxes microphone audio.
+    pub fn uses_mic(&self) -> bool {
+        matches!(
+            self,
+            AudioOutputMode::Combined | AudioOutputMode::SeparateTracks | AudioOutputMode::MicOnly
+        )
+    }
+}
+
+/// POD metadata for an enumerated Windows WASAPI playback or microphone endpoint (`AUD-01`, `AUD-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub friendly_name: String,
+    pub is_default: bool,
+    pub is_playback: bool,
+}
+
+/// Lock-free stereo peak and RMS level snapshot in normalized linear `[0.0, 1.0]` amplitude (`AUD-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct AudioMeterLevel {
+    pub peak_l: f32,
+    pub peak_r: f32,
+    pub rms_l: f32,
+    pub rms_r: f32,
+}
+
+/// Live health state of an independent WASAPI audio capture stream (`AUD-04`, `AUD-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AudioStreamHealth {
+    #[default]
+    Disabled,
+    Active,
+    IdleSilence,
+    DisconnectedRecovering,
+    Error(String),
+}
+
+impl AudioStreamHealth {
+    /// Human-readable status label for UI badges.
+    pub fn label(&self) -> &'static str {
+        match self {
+            AudioStreamHealth::Disabled => "Disabled",
+            AudioStreamHealth::Active => "Active",
+            AudioStreamHealth::IdleSilence => "Idle (Silence)",
+            AudioStreamHealth::DisconnectedRecovering => "Disconnected (Recovering)",
+            AudioStreamHealth::Error(_) => "Error",
+        }
+    }
+}
+
+/// Combined audio metering and health telemetry published to `AppSnapshot` (`D-04`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct AudioTelemetrySnapshot {
+    pub system_health: AudioStreamHealth,
+    pub mic_health: AudioStreamHealth,
+    pub system_meter: AudioMeterLevel,
+    pub mic_meter: AudioMeterLevel,
+    pub warning: Option<String>,
+}
+
 /// Immutable state snapshot published from background coordinator to the UI thread.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSnapshot {
@@ -278,6 +380,9 @@ pub struct AppSnapshot {
     pub recording_notice: Option<String>,
     pub recovery_file_path: Option<PathBuf>,
     pub can_retry_software: bool,
+    pub playback_devices: Vec<AudioDeviceInfo>,
+    pub mic_devices: Vec<AudioDeviceInfo>,
+    pub audio_telemetry: AudioTelemetrySnapshot,
 }
 
 /// Commands dispatched from the UI thread to the background coordinator.
@@ -287,6 +392,7 @@ pub enum UiCommand {
     ValidateOutputDir(PathBuf),
     SelectView(NavView),
     RefreshSources,
+    RefreshAudioDevices,
     SelectSource(SelectedSource),
     SetPreviewEnabled(bool),
     RestoreMinimizedWindow(WindowId),
@@ -334,6 +440,11 @@ mod tests {
         assert_send_sync::<RecordingState>();
         assert_send_sync::<QualityPreset>();
         assert_send_sync::<RecordingTelemetry>();
+        assert_send_sync::<AudioOutputMode>();
+        assert_send_sync::<AudioDeviceInfo>();
+        assert_send_sync::<AudioMeterLevel>();
+        assert_send_sync::<AudioStreamHealth>();
+        assert_send_sync::<AudioTelemetrySnapshot>();
     }
 
     #[test]
