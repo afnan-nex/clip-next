@@ -67,7 +67,17 @@ Plans:
   1. Capture Sources view displays running application windows with title, process name, PID, extracted window icon, pixel dimensions, minimized/visible indicator, and initial capture compatibility status.
   2. Window enumeration excludes Windows shell/virtual-desktop ghosts (`DWMWA_CLOAKED`), resolves UWP `ApplicationFrameWindow` child PIDs/icons, reports accurate `DWMWA_EXTENDED_FRAME_BOUNDS` dimensions, and flags UIPI-elevated or protected windows.
   3. User can manually refresh or rely on periodic auto-refresh of the source list and select any supported window, entire desktop display, or individual monitor as the active capture source without UI stalls.
-**Plans**: TBD
+**Plans:** 3 plans
+
+Plans:
+**Wave 1**
+- [ ] 02-01-PLAN.md — Tracer Slice: Enable Win32 feature flags, define POD source DTOs, and implement basic EnumWindows + EnumDisplayMonitors
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 02-02-PLAN.md — Implement DWMWA_CLOAKED filtering, UWP child PID resolution, DWMWA_EXTENDED_FRAME_BOUNDS, UIPI detection, and RAII HICON->RGBA32 extraction
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 02-03-PLAN.md — Wire off-UI MTA enumeration, 2.5s auto-refresh, Closed / Missing selection stability, Capture Sources UI, and Dashboard active source summary
 **UI hint**: yes
 
 ### Phase 3: Capture Proof of Concept & Minimized-Window Freshness Validation
@@ -155,7 +165,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Foundation, Storage, Logging & FFmpeg Discovery | 7/7 | Complete    | 2026-11-25 |
-| 2. Window & Display Enumeration | 0/TBD | Not started | - |
+| 2. Window & Display Enumeration | 0/3 | Not started | - |
 | 3. Capture Proof of Concept & Minimized-Window Freshness Validation | 0/TBD | Not started | - |
 | 4. Video Recording Pipeline & Crash-Safe Muxing | 0/TBD | Not started | - |
 | 5. Independent WASAPI Audio & A/V Synchronization | 0/TBD | Not started | - |
