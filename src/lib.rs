@@ -283,3 +283,36 @@ fn publish_snapshot(
         ctx.request_repaint();
     }
 }
+
+#[cfg(test)]
+mod skeleton_tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn walking_skeleton_app_initializes_snapshot_and_dispatches_reprobe() {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let bin_dir = temp_dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("create bin dir");
+        fs::write(bin_dir.join("ffmpeg.exe"), b"stub").expect("write ffmpeg stub");
+        fs::write(bin_dir.join("ffprobe.exe"), b"stub").expect("write ffprobe stub");
+
+        let paths = AppPaths::resolve_with_exe_dir(temp_dir.path()).expect("resolve paths");
+        let (cmd_tx, cmd_rx) = bounded::<UiCommand>(8);
+        let (_snap_tx, snap_rx) = bounded::<AppSnapshot>(8);
+
+        let app = WalkingSkeletonApp::new(&paths, cmd_tx, snap_rx);
+        assert_eq!(app.snapshot().current_view, NavView::Dashboard);
+        assert_eq!(app.snapshot().recordings_dir, paths.recordings_dir());
+        assert_eq!(app.snapshot().temp_dir, paths.temp_dir());
+        assert_eq!(app.snapshot().ffmpeg_path, paths.ffmpeg_exe());
+        assert_eq!(app.snapshot().ffprobe_path, paths.ffprobe_exe());
+
+        assert!(app.send_command(UiCommand::ReprobeFfmpeg));
+        assert_eq!(
+            cmd_rx.try_recv().expect("receive ReprobeFfmpeg"),
+            UiCommand::ReprobeFfmpeg
+        );
+    }
+}

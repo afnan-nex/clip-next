@@ -241,3 +241,39 @@ pub fn ensure_default_settings(paths: &AppPaths) -> Result<PathBuf, StorageError
 
     Ok(settings_path)
 }
+
+#[cfg(test)]
+mod tracer_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn resolve_with_exe_dir_fails_without_bin_even_if_path_has_ffmpeg() {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let result = AppPaths::resolve_with_exe_dir(temp_dir.path());
+        assert!(
+            matches!(result, Err(StorageError::FfmpegNotFound { .. })),
+            "expected FfmpegNotFound without <exe_dir>/bin/, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_with_exe_dir_succeeds_portable_when_bin_present() {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let bin_dir = temp_dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("create bin dir");
+        fs::write(bin_dir.join("ffmpeg.exe"), b"stub").expect("write ffmpeg stub");
+        fs::write(bin_dir.join("ffprobe.exe"), b"stub").expect("write ffprobe stub");
+
+        let paths = AppPaths::resolve_with_exe_dir(temp_dir.path()).expect("resolve portable");
+        assert_eq!(paths.storage_mode(), StorageMode::Portable);
+        assert!(paths.is_portable());
+        assert_eq!(paths.data_root(), temp_dir.path());
+        assert!(paths.config_dir().is_dir());
+        assert!(paths.logs_dir().is_dir());
+        assert!(paths.recordings_dir().is_dir());
+        assert!(paths.temp_dir().is_dir());
+        assert_eq!(paths.ffmpeg_exe(), bin_dir.join("ffmpeg.exe"));
+        assert_eq!(paths.ffprobe_exe(), bin_dir.join("ffprobe.exe"));
+    }
+}
