@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use eframe::egui;
 
 use crate::capture::{PreviewSlot, describe_status};
-use crate::compression::CompressionRequest;
+use crate::compression::{
+    CompressionRequest, TargetAudioCodec, TargetContainer, TargetSizeUnit, TargetVideoCodec,
+};
 use crate::storage::AppSettings;
 use crate::utils::{
     AppSnapshot, AudioMeterLevel, AudioStreamHealth, CaptureStatus, EncoderStatus, NavView,
@@ -43,6 +45,68 @@ pub enum UiAction {
     StartCompression(CompressionRequest),
     CancelCompression,
     ClearCompressionResult,
+}
+
+/// UI-selected compression mode (`CMP-03`, D-06).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressionUiMode {
+    TargetSize,
+    TargetQuality,
+    ReduceByPercentage,
+    CustomBitrate,
+}
+
+impl CompressionUiMode {
+    pub const ALL: [CompressionUiMode; 4] = [
+        CompressionUiMode::TargetSize,
+        CompressionUiMode::TargetQuality,
+        CompressionUiMode::ReduceByPercentage,
+        CompressionUiMode::CustomBitrate,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CompressionUiMode::TargetSize => "Target Size",
+            CompressionUiMode::TargetQuality => "Target Quality (CRF)",
+            CompressionUiMode::ReduceByPercentage => "Reduce by %",
+            CompressionUiMode::CustomBitrate => "Custom Bitrate",
+        }
+    }
+}
+
+/// Persistent UI-thread state for the Compression view (`CMP-01`..`CMP-04`, D-06).
+pub struct CompressionUiState {
+    pub mode: CompressionUiMode,
+    pub target_size_value: f64,
+    pub target_size_unit: TargetSizeUnit,
+    pub target_crf: u8,
+    pub reduce_percent: f32,
+    pub custom_video_bitrate_kbps: u32,
+    pub container: TargetContainer,
+    pub video_codec: TargetVideoCodec,
+    pub audio_codec: TargetAudioCodec,
+    pub audio_bitrate_kbps: u32,
+    pub output_dir_override: Option<PathBuf>,
+    pub initialized_from_settings: bool,
+}
+
+impl Default for CompressionUiState {
+    fn default() -> Self {
+        Self {
+            mode: CompressionUiMode::TargetSize,
+            target_size_value: 300.0,
+            target_size_unit: TargetSizeUnit::Mb,
+            target_crf: 23,
+            reduce_percent: 50.0,
+            custom_video_bitrate_kbps: 2500,
+            container: TargetContainer::Mp4,
+            video_codec: TargetVideoCodec::H264,
+            audio_codec: TargetAudioCodec::Aac,
+            audio_bitrate_kbps: 128,
+            output_dir_override: None,
+            initialized_from_settings: false,
+        }
+    }
 }
 
 /// UI-thread state for Capture Sources filtering, auto-refresh, and bounded icon texture caching.
@@ -649,6 +713,7 @@ pub fn render_compact_audio_summary(
 }
 
 /// Dispatch the active navigation view and return any emitted `UiAction`s.
+#[allow(clippy::too_many_arguments)]
 pub fn render_active_view(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -656,6 +721,7 @@ pub fn render_active_view(
     snapshot: &AppSnapshot,
     settings: &mut AppSettings,
     sources_ui: &mut SourcesUiState,
+    compression_ui: &mut CompressionUiState,
     preview_presenter: &PreviewPresenter,
 ) -> Vec<UiAction> {
     let mut actions = Vec::new();
@@ -677,7 +743,7 @@ pub fn render_active_view(
             actions.extend(recording::render(ui, snapshot, settings));
         }
         NavView::Compression => {
-            actions.extend(compression::render(ui, snapshot, settings));
+            actions.extend(compression::render(ui, snapshot, settings, compression_ui));
         }
         NavView::RecordingHistory => {
             actions.extend(history::render(ui, snapshot));

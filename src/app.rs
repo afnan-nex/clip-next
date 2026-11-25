@@ -22,7 +22,7 @@ use crate::storage::{
     self, AppPaths, AppSettings, DEFAULT_MIN_FREE_BYTES, HistoryCompressionState, HistoryEntry,
     HistoryStore, JsonHistoryStore,
 };
-use crate::ui::{self, PreviewPresenter, SourcesUiState, UiAction};
+use crate::ui::{self, CompressionUiState, PreviewPresenter, SourcesUiState, UiAction};
 use crate::utils::{
     AppSnapshot, CaptureMetrics, CaptureStatus, ComMtaGuard, CompressionJobState, EncoderStatus,
     NavView, RecordingState, RecordingTelemetry, SelectedSource, UiCommand,
@@ -44,6 +44,7 @@ pub struct UniversalRecorderApp {
     current_view: NavView,
     settings: AppSettings,
     sources_ui: SourcesUiState,
+    compression_ui: CompressionUiState,
     last_source_refresh: Instant,
     pending_save: Option<Box<AppSettings>>,
     cancel_token: CancellationToken,
@@ -159,6 +160,7 @@ impl UniversalRecorderApp {
             current_view: NavView::Dashboard,
             settings,
             sources_ui: SourcesUiState::default(),
+            compression_ui: CompressionUiState::default(),
             last_source_refresh: Instant::now(),
             pending_save: None,
             cancel_token,
@@ -370,6 +372,7 @@ impl eframe::App for UniversalRecorderApp {
             &snapshot,
             &mut self.settings,
             &mut self.sources_ui,
+            &mut self.compression_ui,
             &self.preview_presenter,
         ));
 
