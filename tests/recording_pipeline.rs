@@ -110,13 +110,12 @@ async fn bundled_ffmpeg_named_pipe_bgra_records_playable_mp4() {
     let slot = RecordingFrameSlot::new();
     let start_hns = 1_000_000u64;
     let mut pacer = QpcCfrPacer::new(fps, start_hns);
-    let interval_hns = pacer.frame_interval_hns();
     let queue = writer.queue();
     let mut scratch = Vec::new();
 
     // Stream 15 synthetic BGRA frames (1 second at 15 FPS) through slot -> pacer -> pipe queue.
     for i in 0..15u64 {
-        let now_hns = start_hns + i * interval_hns;
+        let now_hns = start_hns + (i * 10_000_000) / 15;
         if i % 3 == 0 {
             let mut bgra = vec![0u8; (src_w * src_h * 4) as usize];
             for px in bgra.as_chunks_mut::<4>().0 {
