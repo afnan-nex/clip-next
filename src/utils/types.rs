@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::recorder::state::{QualityPreset, RecordingState, RecordingTelemetry};
+
 /// Cross-thread safe window identifier wrapping a Win32 `HWND` (`isize` instead of `*mut c_void`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WindowId(pub isize);
@@ -271,6 +273,11 @@ pub struct AppSnapshot {
     pub capture_status: CaptureStatus,
     pub capture_metrics: CaptureMetrics,
     pub preview_enabled: bool,
+    pub recording_state: RecordingState,
+    pub recording_telemetry: RecordingTelemetry,
+    pub recording_notice: Option<String>,
+    pub recovery_file_path: Option<PathBuf>,
+    pub can_retry_software: bool,
 }
 
 /// Commands dispatched from the UI thread to the background coordinator.
@@ -283,6 +290,12 @@ pub enum UiCommand {
     SelectSource(SelectedSource),
     SetPreviewEnabled(bool),
     RestoreMinimizedWindow(WindowId),
+    StartRecording,
+    PauseRecording,
+    ResumeRecording,
+    StopRecording,
+    RetrySoftwareRecording,
+    DismissRecordingNotice,
     Shutdown,
 }
 
@@ -318,6 +331,9 @@ mod tests {
         assert_send_sync::<ActiveBackend>();
         assert_send_sync::<CaptureMetrics>();
         assert_send_sync::<PreviewFrame>();
+        assert_send_sync::<RecordingState>();
+        assert_send_sync::<QualityPreset>();
+        assert_send_sync::<RecordingTelemetry>();
     }
 
     #[test]

@@ -42,6 +42,9 @@ pub struct RecordingSettings {
     pub resolution: String,
     pub output_directory: PathBuf,
     pub cursor_visible: bool,
+    pub quality_preset: String,
+    pub custom_crf: u32,
+    pub custom_bitrate_kbps: Option<u32>,
 }
 
 impl Default for RecordingSettings {
@@ -53,6 +56,9 @@ impl Default for RecordingSettings {
             resolution: "original".to_owned(),
             output_directory: PathBuf::new(),
             cursor_visible: true,
+            quality_preset: "balanced".to_owned(),
+            custom_crf: 23,
+            custom_bitrate_kbps: None,
         }
     }
 }
@@ -347,6 +353,9 @@ mod tests {
         assert!(!loaded.general.start_minimized);
         assert_eq!(loaded.recording.fps, 60);
         assert_eq!(loaded.recording.format, "mp4");
+        assert_eq!(loaded.recording.quality_preset, "balanced");
+        assert_eq!(loaded.recording.custom_crf, 23);
+        assert_eq!(loaded.recording.custom_bitrate_kbps, None);
         assert_eq!(loaded.recording.output_directory, default_rec);
         assert_eq!(loaded.audio.microphone_device, "default");
         assert_eq!(loaded.audio.system_audio_device, "default");

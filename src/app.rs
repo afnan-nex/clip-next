@@ -64,6 +64,11 @@ impl UniversalRecorderApp {
             capture_status: CaptureStatus::Available,
             capture_metrics: CaptureMetrics::default(),
             preview_enabled: true,
+            recording_state: crate::utils::RecordingState::Idle,
+            recording_telemetry: crate::utils::RecordingTelemetry::default(),
+            recording_notice: None,
+            recovery_file_path: None,
+            can_retry_software: false,
         }
     }
 
@@ -466,6 +471,22 @@ async fn run_coordinator_loop(
                 if !cancel_token.is_cancelled() {
                     run_discovery_probe(&paths, &snapshot, &ui_ctx_slot, &cancel_token).await;
                 }
+            }
+            CoordinatorCommand::Ui(UiCommand::DismissRecordingNotice) => {
+                if let Ok(mut guard) = snapshot.write() {
+                    guard.recording_notice = None;
+                    guard.can_retry_software = false;
+                }
+                notify_ui(&ui_ctx_slot);
+            }
+            CoordinatorCommand::Ui(
+                UiCommand::StartRecording
+                | UiCommand::PauseRecording
+                | UiCommand::ResumeRecording
+                | UiCommand::StopRecording
+                | UiCommand::RetrySoftwareRecording,
+            ) => {
+                tracing::debug!("recording command received; session orchestration wired in Wave 2");
             }
             CoordinatorCommand::SaveSettings(new_settings) => {
                 current_settings = (*new_settings).clone();
