@@ -388,6 +388,8 @@ impl NamedPipeVideoWriter {
         let mut mic_audio_queue = None;
         let mut audio_writer_tasks = Vec::with_capacity(audio_servers.len());
 
+        let mut audio_connect_rxs = Vec::with_capacity(audio_servers.len());
+
         for (spec, audio_pipe_name, audio_server) in audio_servers {
             let audio_queue = BoundedPipeQueue::new(spec.queue_limit);
             match spec.kind {
@@ -397,27 +399,45 @@ impl NamedPipeVideoWriter {
             audio_pipe_names.push(audio_pipe_name.clone());
             let dummy_frames = Arc::new(AtomicU64::new(0));
             let audio_bytes = Arc::clone(&bytes_written);
+            let (conn_tx, conn_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+            audio_connect_rxs.push(conn_rx);
             audio_writer_tasks.push(tokio::spawn(async move {
-                tokio::time::timeout(PIPE_CONNECT_TIMEOUT, audio_server.connect())
+                let conn_res = tokio::time::timeout(PIPE_CONNECT_TIMEOUT, audio_server.connect())
                     .await
                     .map_err(|_| {
                         format!("Timed out waiting 5s for ffmpeg.exe to open {audio_pipe_name}")
-                    })?
-                    .map_err(|err| {
-                        format!("Audio named pipe connect failed ({audio_pipe_name}): {err}")
-                    })?;
+                    })
+                    .and_then(|res| {
+                        res.map_err(|err| {
+                            format!("Audio named pipe connect failed ({audio_pipe_name}): {err}")
+                        })
+                    });
+                if let Err(err) = conn_res {
+                    let _ = conn_tx.send(Err(err.clone()));
+                    return Err(err);
+                }
+                let _ = conn_tx.send(Ok(()));
                 run_pipe_writer_loop(audio_server, audio_queue, dummy_frames, audio_bytes).await
             }));
         }
 
         let connect_result = tokio::select! {
-            res = tokio::time::timeout(PIPE_CONNECT_TIMEOUT, server.connect()) => {
-                match res {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(err)) => Err(format!("Named pipe connect failed: {err}")),
-                    Err(_) => Err("Timed out waiting 5s for ffmpeg.exe to open video pipe".to_owned()),
+            res = async {
+                tokio::time::timeout(PIPE_CONNECT_TIMEOUT, server.connect())
+                    .await
+                    .map_err(|_| "Timed out waiting 5s for ffmpeg.exe to open video pipe".to_owned())?
+                    .map_err(|err| format!("Named pipe connect failed: {err}"))?;
+                for rx in audio_connect_rxs {
+                    match rx.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => return Err(err),
+                        Err(_) => {
+                            return Err("Audio pipe connect task exited unexpectedly".to_owned());
+                        }
+                    }
                 }
-            }
+                Ok(())
+            } => res,
             status = child.wait() => {
                 let code = status.ok().and_then(|s| s.code());
                 Err(format!("ffmpeg.exe exited early during startup (exit code {code:?})"))
@@ -581,8 +601,10 @@ impl NamedPipeVideoWriter {
         }
 
         let mut writer_timed_out = false;
+        let drain_deadline = tokio::time::Instant::now() + PIPE_WRITER_DRAIN_TIMEOUT;
+
         if let Some(mut handle) = self.writer_task.take() {
-            match tokio::time::timeout(PIPE_WRITER_DRAIN_TIMEOUT, &mut handle).await {
+            match tokio::time::timeout_at(drain_deadline, &mut handle).await {
                 Ok(Ok(Ok(()))) => {}
                 Ok(Ok(Err(err))) => {
                     tracing::warn!(pipe = %self.pipe_name, error = %err, "pipe writer loop ended with error");
@@ -604,7 +626,7 @@ impl NamedPipeVideoWriter {
         }
 
         for mut handle in self.audio_writer_tasks.drain(..) {
-            match tokio::time::timeout(PIPE_WRITER_DRAIN_TIMEOUT, &mut handle).await {
+            match tokio::time::timeout_at(drain_deadline, &mut handle).await {
                 Ok(Ok(Ok(()))) => {}
                 Ok(Ok(Err(err))) => {
                     tracing::warn!(error = %err, "audio pipe writer loop ended with error");
