@@ -17,9 +17,9 @@ Requirements for initial production-ready Windows x64 release. Each maps to road
 
 ### Window & Display Sources
 
-- [ ] **SRC-01**: User can view an enumerated list of running application windows showing title, process name, PID, window icon, dimensions, minimized/visible status, and capture compatibility status
-- [ ] **SRC-02**: Window enumeration filters Windows shell/virtual-desktop ghosts (`DWMWA_CLOAKED`), resolves UWP `ApplicationFrameWindow` child PIDs/icons, reports accurate `DWMWA_EXTENDED_FRAME_BOUNDS` dimensions, and flags UIPI-elevated or protected windows
-- [ ] **SRC-03**: User can refresh the window list manually or automatically and select any supported window, entire desktop display, or individual monitor as the capture source
+- [x] **SRC-01**: User can view an enumerated list of running application windows showing title, process name, PID, window icon, dimensions, minimized/visible status, and capture compatibility status
+- [x] **SRC-02**: Window enumeration filters Windows shell/virtual-desktop ghosts (`DWMWA_CLOAKED`), resolves UWP `ApplicationFrameWindow` child PIDs/icons, reports accurate `DWMWA_EXTENDED_FRAME_BOUNDS` dimensions, and flags UIPI-elevated or protected windows
+- [x] **SRC-03**: User can refresh the window list manually or automatically and select any supported window, entire desktop display, or individual monitor as the capture source
 
 ### Capture & Minimized-Window Validation
 
@@ -104,9 +104,9 @@ Which phases cover which requirements. Updated during roadmap creation.
 | FND-03 | Phase 1 | Complete |
 | FND-04 | Phase 1 | Complete |
 | FND-05 | Phase 8 | Pending |
-| SRC-01 | Phase 2 | Pending |
-| SRC-02 | Phase 2 | Pending |
-| SRC-03 | Phase 2 | Pending |
+| SRC-01 | Phase 2 | Complete |
+| SRC-02 | Phase 2 | Complete |
+| SRC-03 | Phase 2 | Complete |
 | CAP-01 | Phase 3 | Pending |
 | CAP-02 | Phase 3 | Pending |
 | CAP-03 | Phase 3 | Pending |

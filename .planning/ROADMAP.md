@@ -13,7 +13,7 @@ Universal Recorder is built incrementally from the lowest-level OS and subproces
 Decimal phases appear between their surrounding integers in numeric order.
 
 - [x] **Phase 1: Foundation, Storage, Logging & FFmpeg Discovery** - Establish the standalone Rust/`egui` workspace, STA/MTA isolation, atomic settings, diagnostic logs, disk guards, and 1-frame bundled FFmpeg/FFprobe capability probes. (completed 2026-11-25)
-- [ ] **Phase 2: Window & Display Enumeration** - Enumerate running windows and displays off the UI thread with cloaked/UWP filtering, accurate bounds, elevation badges, and Capture Sources selection.
+- [x] **Phase 2: Window & Display Enumeration** - Enumerate running windows and displays off the UI thread with cloaked/UWP filtering, accurate bounds, elevation badges, and Capture Sources selection. (completed 2026-11-25)
 - [ ] **Phase 3: Capture Proof of Concept & Minimized-Window Freshness Validation** - Prove WGC window capture, DXGI display capture, timeout-sandboxed minimized probing, 6-state frozen/black-frame detection, and single-slot live preview.
 - [ ] **Phase 4: Video Recording Pipeline & Crash-Safe Muxing** - Wire capture into bounded queues, a QPC CFR pacer, overlapped video pipes, MP4/MKV presets with hardware fallback, and 9-state crash recovery.
 - [ ] **Phase 5: Independent WASAPI Audio & A/V Synchronization** - Add independent WASAPI loopback and microphone capture with meters, device-loss recovery, QPC silence synthesis, resampling, and all 5 audio modes.
@@ -67,17 +67,17 @@ Plans:
   1. Capture Sources view displays running application windows with title, process name, PID, extracted window icon, pixel dimensions, minimized/visible indicator, and initial capture compatibility status.
   2. Window enumeration excludes Windows shell/virtual-desktop ghosts (`DWMWA_CLOAKED`), resolves UWP `ApplicationFrameWindow` child PIDs/icons, reports accurate `DWMWA_EXTENDED_FRAME_BOUNDS` dimensions, and flags UIPI-elevated or protected windows.
   3. User can manually refresh or rely on periodic auto-refresh of the source list and select any supported window, entire desktop display, or individual monitor as the active capture source without UI stalls.
-**Plans:** 3 plans
+**Plans:** 3/3 plans complete
 
 Plans:
 **Wave 1**
-- [ ] 02-01-PLAN.md — Tracer Slice: Enable Win32 feature flags, define POD source DTOs, and implement basic EnumWindows + EnumDisplayMonitors
+- [x] 02-01-PLAN.md — Tracer Slice: Enable Win32 feature flags, define POD source DTOs, and implement basic EnumWindows + EnumDisplayMonitors
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 02-02-PLAN.md — Implement DWMWA_CLOAKED filtering, UWP child PID resolution, DWMWA_EXTENDED_FRAME_BOUNDS, UIPI detection, and RAII HICON->RGBA32 extraction
+- [x] 02-02-PLAN.md — Implement DWMWA_CLOAKED filtering, UWP child PID resolution, DWMWA_EXTENDED_FRAME_BOUNDS, UIPI detection, and RAII HICON->RGBA32 extraction
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 02-03-PLAN.md — Wire off-UI MTA enumeration, 2.5s auto-refresh, Closed / Missing selection stability, Capture Sources UI, and Dashboard active source summary
+- [x] 02-03-PLAN.md — Wire off-UI MTA enumeration, 2.5s auto-refresh, Closed / Missing selection stability, Capture Sources UI, and Dashboard active source summary
 **UI hint**: yes
 
 ### Phase 3: Capture Proof of Concept & Minimized-Window Freshness Validation
@@ -165,7 +165,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Foundation, Storage, Logging & FFmpeg Discovery | 7/7 | Complete    | 2026-11-25 |
-| 2. Window & Display Enumeration | 0/3 | Not started | - |
+| 2. Window & Display Enumeration | 3/3 | Complete    | 2026-11-25 |
 | 3. Capture Proof of Concept & Minimized-Window Freshness Validation | 0/TBD | Not started | - |
 | 4. Video Recording Pipeline & Crash-Safe Muxing | 0/TBD | Not started | - |
 | 5. Independent WASAPI Audio & A/V Synchronization | 0/TBD | Not started | - |
