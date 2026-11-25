@@ -130,6 +130,10 @@ impl AppPaths {
         &self.config_dir
     }
 
+    pub fn history_json(&self) -> PathBuf {
+        self.config_dir.join("history.json")
+    }
+
     pub fn logs_dir(&self) -> &Path {
         &self.logs_dir
     }
