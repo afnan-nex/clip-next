@@ -25,7 +25,7 @@ use crate::utils::{
 };
 
 /// Internal coordinator commands sent from the STA UI thread to the MTA Tokio worker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum CoordinatorCommand {
     Ui(UiCommand),
     SaveSettings(Box<AppSettings>),

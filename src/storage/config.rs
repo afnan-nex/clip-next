@@ -127,14 +127,20 @@ impl AudioSettings {
     }
 }
 
+fn default_safety_margin_percent() -> f32 {
+    2.0
+}
+
 /// Target-size compression defaults (`prd.txt` §13).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct CompressionSettings {
     pub default_mode: String,
     pub target_size: u64,
     pub target_unit: String,
     pub audio_bitrate: u32,
+    #[serde(default = "default_safety_margin_percent")]
+    pub safety_margin_percent: f32,
 }
 
 impl Default for CompressionSettings {
@@ -144,6 +150,7 @@ impl Default for CompressionSettings {
             target_size: 300,
             target_unit: "MB".to_owned(),
             audio_bitrate: 128,
+            safety_margin_percent: default_safety_margin_percent(),
         }
     }
 }
@@ -168,7 +175,7 @@ impl Default for AdvancedSettings {
 }
 
 /// Root 5-section application configuration persisted to `config/settings.json` (`prd.txt` §13).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct AppSettings {
     pub general: GeneralSettings,

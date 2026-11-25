@@ -21,7 +21,7 @@ use crate::utils::{
 const MAX_ICON_CACHE_ENTRIES: usize = 256;
 
 /// Presentation-layer intents emitted by `src/ui/*` views and translated by `src/app.rs`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum UiAction {
     ReprobeFfmpeg,
     ValidateOutputDir(PathBuf),

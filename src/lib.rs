@@ -1,6 +1,7 @@
 pub mod app;
 pub mod audio;
 pub mod capture;
+pub mod compression;
 pub mod encoder;
 pub mod recorder;
 pub mod storage;
