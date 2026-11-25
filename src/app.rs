@@ -491,7 +491,17 @@ async fn run_source_enumeration(
     }
     notify_ui(ui_ctx_slot);
 
-    let join_result = tokio::task::spawn_blocking(crate::capture::enumeration::enumerate_all).await;
+    let join_result = tokio::task::spawn_blocking(|| {
+        let _com_guard = match ComMtaGuard::enter_mta() {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to enter COM MTA on enumeration blocking thread");
+                None
+            }
+        };
+        crate::capture::enumeration::enumerate_all()
+    })
+    .await;
 
     if cancel_token.is_cancelled() {
         if let Ok(mut guard) = snapshot.write() {
