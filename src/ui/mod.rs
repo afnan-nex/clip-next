@@ -25,8 +25,44 @@ pub enum UiAction {
 /// Apply the configured `ThemeMode` to the `egui::Context`.
 pub fn apply_theme(ctx: &egui::Context, theme: ThemeMode) {
     match theme {
-        ThemeMode::Dark => ctx.set_theme(egui::Theme::Dark),
-        ThemeMode::Light => ctx.set_theme(egui::Theme::Light),
+        ThemeMode::Dark => {
+            ctx.set_theme(egui::Theme::Dark);
+            ctx.set_visuals(egui::Visuals::dark());
+        }
+        ThemeMode::Light => {
+            let mut visuals = egui::Visuals::light();
+            let text_primary = egui::Color32::from_rgb(24, 28, 34);
+            let text_secondary = egui::Color32::from_rgb(75, 85, 99);
+            let text_active = egui::Color32::from_rgb(17, 24, 39);
+            visuals.override_text_color = Some(text_primary);
+            visuals.weak_text_color = Some(text_secondary);
+            visuals.widgets.noninteractive.fg_stroke.color = text_primary;
+            visuals.widgets.inactive.fg_stroke.color = egui::Color32::from_rgb(31, 41, 55);
+            visuals.widgets.hovered.fg_stroke.color = text_active;
+            visuals.widgets.active.fg_stroke.color = text_active;
+            ctx.set_visuals_of(egui::Theme::Light, visuals.clone());
+            ctx.set_theme(egui::Theme::Light);
+            ctx.set_visuals(visuals);
+        }
+    }
+}
+
+/// Theme-aware `(ok, warn, error, muted)` colors with high contrast in both Dark and Light modes.
+pub fn semantic_colors(ui: &egui::Ui) -> (egui::Color32, egui::Color32, egui::Color32, egui::Color32) {
+    if ui.visuals().dark_mode {
+        (
+            egui::Color32::from_rgb(60, 179, 113),
+            egui::Color32::from_rgb(230, 160, 40),
+            egui::Color32::from_rgb(220, 70, 70),
+            egui::Color32::from_rgb(150, 165, 185),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(21, 128, 61),
+            egui::Color32::from_rgb(180, 83, 9),
+            egui::Color32::from_rgb(185, 28, 28),
+            egui::Color32::from_rgb(71, 85, 105),
+        )
     }
 }
 
@@ -60,11 +96,12 @@ pub fn render_sidebar(ui: &mut egui::Ui, current: &mut NavView) -> Vec<UiAction>
 
 /// Render a compact colored status badge for a probed FFmpeg encoder.
 pub fn encoder_status_badge(ui: &mut egui::Ui, status: &EncoderStatus) {
+    let (ok, warn, err, muted) = semantic_colors(ui);
     let (text, color) = match status {
-        EncoderStatus::Available => ("Available", egui::Color32::from_rgb(60, 179, 113)),
-        EncoderStatus::Unavailable => ("Unavailable", egui::Color32::from_rgb(205, 92, 92)),
-        EncoderStatus::TimedOut => ("TimedOut", egui::Color32::from_rgb(230, 160, 40)),
-        EncoderStatus::Pending => ("Pending", egui::Color32::from_rgb(130, 150, 180)),
+        EncoderStatus::Available => ("Available", ok),
+        EncoderStatus::Unavailable => ("Unavailable", err),
+        EncoderStatus::TimedOut => ("TimedOut", warn),
+        EncoderStatus::Pending => ("Pending", muted),
     };
     ui.colored_label(color, text);
 }

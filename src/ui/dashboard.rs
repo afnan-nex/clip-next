@@ -62,10 +62,8 @@ pub fn render(ui: &mut egui::Ui, snapshot: &AppSnapshot, settings: &AppSettings)
                 ui.label("Running startup 1-frame 256x256 encoder probes...");
             } else if let Some(report) = &snapshot.discovery {
                 if let Some(fatal) = &report.fatal_error {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(220, 70, 70),
-                        format!("Discovery Error: {fatal}"),
-                    );
+                    let (_, _, err_color, _) = super::semantic_colors(ui);
+                    ui.colored_label(err_color, format!("Discovery Error: {fatal}"));
                 }
 
                 ui.label(format!(
@@ -131,12 +129,13 @@ pub fn render(ui: &mut egui::Ui, snapshot: &AppSnapshot, settings: &AppSettings)
 
             if let Some(disk) = &snapshot.disk_status {
                 ui.horizontal(|ui| {
+                    let (ok_color, warn_color, err_color, _) = super::semantic_colors(ui);
                     let (label, color) = if disk.writable && disk.sufficient {
-                        ("Writable & Sufficient", egui::Color32::from_rgb(60, 179, 113))
+                        ("Writable & Sufficient", ok_color)
                     } else if disk.writable {
-                        ("Low Disk Space", egui::Color32::from_rgb(230, 160, 40))
+                        ("Low Disk Space", warn_color)
                     } else {
-                        ("Not Writable", egui::Color32::from_rgb(220, 70, 70))
+                        ("Not Writable", err_color)
                     };
                     ui.colored_label(color, format!("[{label}]"));
                     ui.label(format!(

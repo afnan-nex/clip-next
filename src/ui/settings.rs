@@ -87,12 +87,13 @@ pub fn render(
             if let Some(disk) = &snapshot.disk_status {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
+                    let (ok_color, warn_color, err_color, _) = super::semantic_colors(ui);
                     let (badge, color) = if disk.writable && disk.sufficient {
-                        ("OK", egui::Color32::from_rgb(60, 179, 113))
+                        ("OK", ok_color)
                     } else if disk.writable {
-                        ("LOW SPACE", egui::Color32::from_rgb(230, 160, 40))
+                        ("LOW SPACE", warn_color)
                     } else {
-                        ("ERROR", egui::Color32::from_rgb(220, 70, 70))
+                        ("ERROR", err_color)
                     };
                     ui.colored_label(color, format!("[{badge}]"));
                     ui.label(format!(
