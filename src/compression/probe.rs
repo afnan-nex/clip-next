@@ -133,7 +133,7 @@ pub async fn probe_media(
                     "json",
                     "-count_packets",
                     "-show_entries",
-                    "stream=codec_type,nb_read_packets,avg_frame_rate,disposition",
+                    "stream=codec_type,nb_read_packets,avg_frame_rate,r_frame_rate,disposition",
                 ],
                 input_path,
                 cancel,
@@ -160,6 +160,7 @@ pub async fn probe_media(
                         .avg_frame_rate
                         .as_deref()
                         .and_then(parse_rational_fps)
+                        .or_else(|| s.r_frame_rate.as_deref().and_then(parse_rational_fps))
                         .filter(|v| *v > 0.0)?;
                     let secs = packets / fps;
                     (secs.is_finite() && secs > 0.0).then_some(secs)
@@ -451,4 +452,152 @@ fn parse_hms_duration(raw: &str) -> Option<f64> {
     }
     let total = hours * 3600.0 + mins * 60.0 + secs;
     (total.is_finite() && total > 0.0).then_some(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn parses_mkv_tags_duration_when_format_and_stream_duration_absent() {
+        let json = r#"{
+            "format": {
+                "format_name": "matroska,webm",
+                "duration": "N/A",
+                "size": "123456"
+            },
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1280,
+                    "height": 720,
+                    "r_frame_rate": "30/1",
+                    "avg_frame_rate": "30/1",
+                    "tags": {
+                        "DURATION": "00:00:02.500000000"
+                    }
+                }
+            ]
+        }"#;
+
+        let summary = parse_ffprobe_json(json, Path::new("sample.mkv"), 0).unwrap();
+        assert!((summary.duration_secs - 2.5).abs() < 1e-6);
+        assert_eq!(summary.width, 1280);
+        assert_eq!(summary.height, 720);
+        assert!(!summary.is_vfr);
+        assert!(!summary.has_audio);
+        assert_eq!(summary.source_audio_bitrate_bps, 0);
+    }
+
+    #[test]
+    fn falls_back_to_nb_frames_over_avg_fps_and_unknown_duration_triggers_tier_5() {
+        let json_nb_frames = r#"{
+            "format": { "format_name": "mp4", "duration": "N/A", "size": "50000" },
+            "streams": [{
+                "codec_type": "video",
+                "codec_name": "h264",
+                "width": 640,
+                "height": 360,
+                "r_frame_rate": "30/1",
+                "avg_frame_rate": "30/1",
+                "nb_frames": "90"
+            }]
+        }"#;
+
+        let summary = parse_ffprobe_json(json_nb_frames, Path::new("frames.mp4"), 0).unwrap();
+        assert!((summary.duration_secs - 3.0).abs() < 1e-6);
+
+        let json_no_duration = r#"{
+            "format": { "format_name": "matroska", "duration": "N/A" },
+            "streams": [{
+                "codec_type": "video",
+                "codec_name": "vp9",
+                "width": 640,
+                "height": 360,
+                "r_frame_rate": "0/0",
+                "avg_frame_rate": "30/1"
+            }]
+        }"#;
+
+        let err = parse_ffprobe_json(json_no_duration, Path::new("nodur.mkv"), 4096).unwrap_err();
+        assert!(matches!(err, CompressionError::UnknownDuration { .. }));
+    }
+
+    #[test]
+    fn detects_vfr_when_r_fps_and_avg_fps_diverge_over_2_percent() {
+        let json = r#"{
+            "format": { "format_name": "mp4", "duration": "10.0", "size": "200000" },
+            "streams": [{
+                "codec_type": "video",
+                "codec_name": "h264",
+                "width": 1920,
+                "height": 1080,
+                "r_frame_rate": "60/1",
+                "avg_frame_rate": "47/1"
+            }]
+        }"#;
+
+        let summary = parse_ffprobe_json(json, Path::new("vfr.mp4"), 0).unwrap();
+        assert!(summary.is_vfr);
+        assert!((summary.effective_fps - 47.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn handles_missing_audio_cleanly() {
+        let json = r#"{
+            "format": { "format_name": "mp4", "duration": "5.0", "size": "100000" },
+            "streams": [{
+                "codec_type": "video",
+                "codec_name": "h264",
+                "width": 800,
+                "height": 600,
+                "r_frame_rate": "30/1",
+                "avg_frame_rate": "30/1"
+            }]
+        }"#;
+
+        let summary = parse_ffprobe_json(json, Path::new("silent.mp4"), 0).unwrap();
+        assert!(!summary.has_audio);
+        assert!(summary.audio_codec.is_none());
+        assert_eq!(summary.source_audio_bitrate_bps, 0);
+    }
+
+    #[test]
+    fn rejects_audio_only_with_attached_pic_cover_art() {
+        let json = r#"{
+            "format": { "format_name": "mp3", "duration": "180.0", "size": "4000000" },
+            "streams": [
+                {
+                    "codec_type": "audio",
+                    "codec_name": "mp3",
+                    "bit_rate": "192000"
+                },
+                {
+                    "codec_type": "video",
+                    "codec_name": "mjpeg",
+                    "width": 500,
+                    "height": 500,
+                    "disposition": { "attached_pic": 1 }
+                }
+            ]
+        }"#;
+
+        let err = parse_ffprobe_json(json, Path::new("song.mp3"), 0).unwrap_err();
+        assert!(matches!(err, CompressionError::NoVideoStream { .. }));
+    }
+
+    #[test]
+    fn validate_media_input_path_rejects_control_chars_and_missing_files() {
+        let err_empty = validate_media_input_path(Path::new("")).unwrap_err();
+        assert!(matches!(err_empty, CompressionError::InvalidInputPath { .. }));
+
+        let err_ctrl = validate_media_input_path(Path::new("bad\npath.mp4")).unwrap_err();
+        assert!(matches!(err_ctrl, CompressionError::InvalidInputPath { .. }));
+
+        let err_missing =
+            validate_media_input_path(&PathBuf::from("nonexistent_12345_video.mp4")).unwrap_err();
+        assert!(matches!(err_missing, CompressionError::InvalidInputPath { .. }));
+    }
 }
