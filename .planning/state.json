@@ -46,8 +46,8 @@
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step (plan phase 6)",
-    "reason": "Phase 6 of 8 — needs a plan"
+    "label": "Advance to the next step",
+    "reason": "Phase 6 of 8 · 63% · executing"
   },
-  "updated_at": "2026-11-25T18:50:57.291Z"
+  "updated_at": "2026-11-25T20:53:15.494Z"
 }

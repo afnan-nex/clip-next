@@ -38,9 +38,17 @@ created: 2026-11-26
 
 | Task ID | Plan | Wave | Requirement | Threat Ref | Secure Behavior | Test Type | Automated Command | File Exists | Status |
 |---------|------|------|-------------|------------|-----------------|-----------|-------------------|-------------|--------|
-| 06-01-01 | 01 | 1 | CMP-01, CMP-02 | T-06-01 | Placeholder | unit | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib compression` | ❌ W0 | ⬜ pending |
-| 06-02-01 | 02 | 2 | CMP-03, CMP-04 | T-06-02 | Placeholder | integration | `C:\Users\Admin\.cargo\bin\cargo.exe test --test compression_pipeline` | ❌ W0 | ⬜ pending |
-| 06-03-01 | 03 | 3 | HIS-01 | T-06-03 | Placeholder | unit | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib storage::history` | ❌ W0 | ⬜ pending |
+| 06-01-01 | 01 | 1 | CMP-01, CMP-02 | T-06-01 | Reject NUL/control chars in path; invoke `ffprobe.exe` via discrete args + `CREATE_NO_WINDOW` | integration (tracer) | `C:\Users\Admin\.cargo\bin\cargo.exe test --test compression_pipeline tracer` | ❌ W0 | ⬜ pending |
+| 06-01-02 | 01 | 1 | CMP-01 | T-06-01 | Reject audio-only (`attached_pic != 1`), resolve `N/A` duration cascade & VFR safely | unit + integration | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib compression::probe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; C:\Users\Admin\.cargo\bin\cargo.exe test --test compression_pipeline probe` | ❌ W0 | ⬜ pending |
+| 06-01-03 | 01 | 1 | CMP-02 | T-06-02 | Guard `duration <= 0`/non-finite values, clamp margins/CRF/bitrates, check disk space | unit | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib compression::bitrate` | ❌ W0 | ⬜ pending |
+| 06-03-01 | 03 | 1 | HIS-01 | T-06-05 | Atomic `.tmp.<pid>.<seq>` + `sync_all` + `rename` writes and `history.corrupt.<ts>.json` backup | unit | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib storage::history` | ❌ W0 | ⬜ pending |
+| 06-03-02 | 03 | 1 | HIS-01 | T-06-SC | Re-export `HistoryStore` DTOs cleanly with zero new crates | check | `C:\Users\Admin\.cargo\bin\cargo.exe check --all-targets -j 1` | ✅ | ⬜ pending |
+| 06-02-01 | 02 | 2 | CMP-03 | T-06-03 | Discrete FFmpeg arg builders with `-passlogfile` (no `-x265-params` colon bug) | unit | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib compression::presets` | ❌ W0 | ⬜ pending |
+| 06-02-02 | 02 | 2 | CMP-03, CMP-04 | T-06-03, T-06-04 | `.part.<ext>` + `finalize_atomic_rename` non-overwriting output; clean passlog dir on finish/cancel | unit | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib compression::job` | ❌ W0 | ⬜ pending |
+| 06-02-03 | 02 | 2 | CMP-03, CMP-04 | T-06-03, T-06-04 | Real `ffmpeg.exe` 2-pass MP4/MKV/WebM, non-overwrite, size check, and cancel cleanup | integration | `C:\Users\Admin\.cargo\bin\cargo.exe test --test compression_pipeline` | ❌ W0 | ⬜ pending |
+| 06-04-01 | 04 | 3 | CMP-01..CMP-04 | T-06-06 | `Send + Sync` DTOs separating UI and MTA worker threads | unit | `C:\Users\Admin\.cargo\bin\cargo.exe test --lib utils::types` | ✅ | ⬜ pending |
+| 06-04-02 | 04 | 3 | CMP-01..CMP-04, HIS-01 | T-06-06, T-06-07 | Re-validate paths/params on MTA worker; persist completed recordings/compressions to `history.json` | check | `C:\Users\Admin\.cargo\bin\cargo.exe check --all-targets -j 1` | ✅ | ⬜ pending |
+| 06-04-03 | 04 | 3 | CMP-01..CMP-04 | T-06-06 | `rfd` on STA UI thread only; zero `windows` crate imports in `src/ui/*` | full suite + clippy | `C:\Users\Admin\.cargo\bin\cargo.exe test --all-targets -j 1; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; C:\Users\Admin\.cargo\bin\cargo.exe clippy --all-targets -j 1 -- -D warnings` | ✅ | ⬜ pending |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
