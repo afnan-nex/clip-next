@@ -55,12 +55,19 @@ impl SourcesUiState {
         self.prune_and_upload_icons(ctx, windows);
     }
 
-    /// Prune stale icon keys and upload missing `IconBitmap`s into bounded `egui::TextureHandle`s.
+    /// Prune stale icon keys and upload missing `IconBitmap`s into bounded `egui::TextureHandle`s,
+    /// prioritizing visible (`!is_tool_or_hidden`) windows first so >256 hidden/tool windows cannot
+    /// starve visible application icons.
     pub fn prune_and_upload_icons(&mut self, ctx: &egui::Context, windows: &[WindowSourceInfo]) {
         let active_keys: HashSet<u64> = windows.iter().map(|w| w.icon_key).collect();
         self.icon_textures.retain(|k, _| active_keys.contains(k));
 
-        for win in windows {
+        let prioritized = windows
+            .iter()
+            .filter(|w| !w.is_tool_or_hidden)
+            .chain(windows.iter().filter(|w| w.is_tool_or_hidden));
+
+        for win in prioritized {
             if self.icon_textures.contains_key(&win.icon_key) {
                 continue;
             }
