@@ -2,12 +2,18 @@ use eframe::egui;
 
 use crate::storage::AppSettings;
 use crate::ui::{
-    UiAction, encoder_status_badge, format_bytes, semantic_colors, window_compatibility_badge,
+    PreviewPresenter, UiAction, encoder_status_badge, format_bytes, render_live_preview_panel,
+    semantic_colors, window_compatibility_badge,
 };
 use crate::utils::{AppSnapshot, EncoderStatus, NavView, SelectedSource};
 
-/// Render the Phase 1 Dashboard operational overview from immutable `AppSnapshot` and `AppSettings`.
-pub fn render(ui: &mut egui::Ui, snapshot: &AppSnapshot, settings: &AppSettings) -> Vec<UiAction> {
+/// Render the Dashboard operational overview from immutable `AppSnapshot` and `AppSettings`.
+pub fn render(
+    ui: &mut egui::Ui,
+    snapshot: &AppSnapshot,
+    settings: &AppSettings,
+    preview_presenter: &PreviewPresenter,
+) -> Vec<UiAction> {
     let mut actions = Vec::new();
 
     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -117,6 +123,16 @@ pub fn render(ui: &mut egui::Ui, snapshot: &AppSnapshot, settings: &AppSettings)
                 }
             }
         });
+
+        ui.add_space(10.0);
+
+        // Live Capture Preview, 6-State Status Badge, Metrics & Controls (D-01, D-03, D-05)
+        actions.extend(render_live_preview_panel(
+            ui,
+            snapshot,
+            preview_presenter,
+            false,
+        ));
 
         ui.add_space(10.0);
 

@@ -1,14 +1,18 @@
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 
-use crate::ui::{SourcesUiState, UiAction, semantic_colors, window_compatibility_badge};
+use crate::ui::{
+    PreviewPresenter, SourcesUiState, UiAction, render_live_preview_panel, semantic_colors,
+    window_compatibility_badge,
+};
 use crate::utils::{AppSnapshot, SelectedSource, WindowSourceInfo};
 
-/// Render the Capture Sources view (`D-01`..`D-05`) with Displays & Monitors cards and the 6-column Application Windows table.
+/// Render the Capture Sources view (`D-01`..`D-05`) with compact live preview, Displays & Monitors cards, and the 6-column Application Windows table.
 pub fn render(
     ui: &mut egui::Ui,
     snapshot: &AppSnapshot,
     sources_ui: &mut SourcesUiState,
+    preview_presenter: &PreviewPresenter,
 ) -> Vec<UiAction> {
     let mut actions = Vec::new();
 
@@ -81,6 +85,16 @@ pub fn render(
                     });
                 });
         }
+
+        ui.add_space(10.0);
+
+        // Compact Live Capture Preview & Status Panel (D-01, D-03, D-05)
+        actions.extend(render_live_preview_panel(
+            ui,
+            snapshot,
+            preview_presenter,
+            true,
+        ));
 
         ui.add_space(10.0);
 

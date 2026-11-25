@@ -10,7 +10,7 @@ use crate::capture::enumeration::EnumerationResult;
 use crate::capture::{CaptureManagerHandle, PreviewSlot};
 use crate::encoder::discovery;
 use crate::storage::{self, AppPaths, AppSettings, DEFAULT_MIN_FREE_BYTES};
-use crate::ui::{self, SourcesUiState, UiAction};
+use crate::ui::{self, PreviewPresenter, SourcesUiState, UiAction};
 use crate::utils::{
     AppSnapshot, CaptureMetrics, CaptureStatus, ComMtaGuard, EncoderStatus, NavView,
     SelectedSource, UiCommand,
@@ -28,6 +28,7 @@ pub struct UniversalRecorderApp {
     cmd_tx: Sender<CoordinatorCommand>,
     snapshot: Arc<RwLock<AppSnapshot>>,
     preview_slot: Arc<PreviewSlot>,
+    preview_presenter: PreviewPresenter,
     current_view: NavView,
     settings: AppSettings,
     sources_ui: SourcesUiState,
@@ -133,6 +134,7 @@ impl UniversalRecorderApp {
             cmd_tx,
             snapshot,
             preview_slot,
+            preview_presenter: PreviewPresenter::default(),
             current_view: NavView::Dashboard,
             settings,
             sources_ui: SourcesUiState::default(),
@@ -283,6 +285,7 @@ impl eframe::App for UniversalRecorderApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.flush_pending_save(&ctx);
+        self.preview_presenter.sync_from_slot(&ctx, &self.preview_slot);
 
         let snapshot = self.snapshot_clone();
 
@@ -294,6 +297,7 @@ impl eframe::App for UniversalRecorderApp {
             &snapshot,
             &mut self.settings,
             &mut self.sources_ui,
+            &self.preview_presenter,
         ));
 
         if self.current_view == NavView::CaptureSources && self.sources_ui.auto_refresh_enabled {

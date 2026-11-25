@@ -11,10 +11,11 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
+use crate::capture::{PreviewSlot, describe_status};
 use crate::storage::AppSettings;
 use crate::utils::{
-    AppSnapshot, EncoderStatus, NavView, SelectedSource, ThemeMode, WindowCompatibility,
-    WindowSourceInfo,
+    AppSnapshot, CaptureStatus, EncoderStatus, NavView, SelectedSource, ThemeMode,
+    WindowCompatibility, WindowSourceInfo,
 };
 
 const MAX_ICON_CACHE_ENTRIES: usize = 256;
@@ -182,6 +183,176 @@ pub fn encoder_status_badge(ui: &mut egui::Ui, status: &EncoderStatus) {
     ui.colored_label(color, text);
 }
 
+/// Single-slot GPU texture presenter reusing one `egui::TextureHandle` via `TextureHandle::set` (`D-05`).
+#[derive(Default)]
+pub struct PreviewPresenter {
+    texture: Option<egui::TextureHandle>,
+}
+
+impl PreviewPresenter {
+    /// Synchronizes the reused `egui::TextureHandle` from the capacity-1 `PreviewSlot` without blocking.
+    pub fn sync_from_slot(&mut self, ctx: &egui::Context, slot: &PreviewSlot) {
+        if !slot.is_enabled() {
+            self.texture = None;
+            return;
+        }
+
+        let Some(frame) = slot.take_if_dirty() else {
+            return;
+        };
+
+        let expected_len = (frame.width as usize)
+            .saturating_mul(frame.height as usize)
+            .saturating_mul(4);
+        if frame.width == 0 || frame.height == 0 || frame.rgba.len() != expected_len {
+            return;
+        }
+
+        let target_size = [frame.width as usize, frame.height as usize];
+        let image = egui::ColorImage::from_rgba_unmultiplied(target_size, &frame.rgba);
+
+        if let Some(tex) = &mut self.texture
+            && tex.size() == target_size
+        {
+            tex.set(image, egui::TextureOptions::LINEAR);
+        } else {
+            self.texture = Some(ctx.load_texture(
+                "live_preview",
+                image,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+    }
+
+    /// Returns the active preview texture handle, if any frame has been uploaded.
+    pub fn texture(&self) -> Option<&egui::TextureHandle> {
+        self.texture.as_ref()
+    }
+}
+
+/// Render a compact colored status badge for all 6 canonical `CaptureStatus` states (`CAP-04`, `D-03`, `D-05`).
+pub fn capture_status_badge(ui: &mut egui::Ui, status: CaptureStatus) {
+    let (ok, warn, err, muted) = semantic_colors(ui);
+    let (frozen_color, interrupted_color) = if ui.visuals().dark_mode {
+        (
+            egui::Color32::from_rgb(235, 110, 45),
+            egui::Color32::from_rgb(210, 80, 140),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(194, 65, 12),
+            egui::Color32::from_rgb(157, 23, 77),
+        )
+    };
+
+    let color = match status {
+        CaptureStatus::Available => muted,
+        CaptureStatus::Active => ok,
+        CaptureStatus::Limited => warn,
+        CaptureStatus::Frozen => frozen_color,
+        CaptureStatus::Unsupported => err,
+        CaptureStatus::Interrupted => interrupted_color,
+    };
+
+    ui.colored_label(color, format!("[{}]", status.label()));
+}
+
+/// Render the shared live preview panel (`D-01`, `D-03`, `D-05`) for Dashboard (`compact = false`)
+/// and Capture Sources (`compact = true`).
+pub fn render_live_preview_panel(
+    ui: &mut egui::Ui,
+    snapshot: &AppSnapshot,
+    preview_presenter: &PreviewPresenter,
+    compact: bool,
+) -> Vec<UiAction> {
+    let mut actions = Vec::new();
+
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+
+        ui.horizontal(|ui| {
+            ui.strong(if compact {
+                "Live Preview"
+            } else {
+                "Live Capture Preview"
+            });
+            capture_status_badge(ui, snapshot.capture_status);
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let toggle_label = if snapshot.preview_enabled {
+                    "Disable Preview"
+                } else {
+                    "Enable Preview"
+                };
+                if ui.button(toggle_label).clicked() {
+                    actions.push(UiAction::SetPreviewEnabled(!snapshot.preview_enabled));
+                }
+
+                if snapshot.capture_status == CaptureStatus::Frozen
+                    && snapshot.capture_metrics.restore_suggested
+                    && let Some(SelectedSource::Window(win)) = &snapshot.selected_source
+                    && ui.button("Restore Window").clicked()
+                {
+                    actions.push(UiAction::RestoreMinimizedWindow(win.id));
+                }
+            });
+        });
+
+        ui.separator();
+
+        let metrics = &snapshot.capture_metrics;
+        let dimensions = if metrics.source_width > 0 && metrics.source_height > 0 {
+            format!("{}x{}", metrics.source_width, metrics.source_height)
+        } else {
+            "—".to_string()
+        };
+        let last_fresh = match metrics.last_fresh_frame_ms {
+            Some(ms) if ms >= 1000 => format!("{:.1}s ago", ms as f64 / 1000.0),
+            Some(ms) => format!("{ms}ms ago"),
+            None => "—".to_string(),
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("Capture FPS: {:.1}", metrics.capture_fps));
+            ui.label("·");
+            ui.label(format!("Source Dimensions: {dimensions}"));
+            ui.label("·");
+            ui.label(format!("Active Backend: {}", metrics.active_backend.label()));
+            ui.label("·");
+            ui.label(format!("Last Fresh Frame: {last_fresh}"));
+        });
+
+        let desc = describe_status(
+            snapshot.capture_status,
+            metrics.active_backend,
+            metrics.restore_suggested,
+        );
+        ui.small(desc.guidance);
+        ui.add_space(6.0);
+
+        if !snapshot.preview_enabled {
+            ui.weak("Preview disabled. Click Enable Preview to resume live frames.");
+        } else if snapshot.selected_source.is_none() {
+            ui.weak("Select a window or display source to start live preview.");
+        } else if let Some(tex) = preview_presenter.texture() {
+            let max_w = ui
+                .available_width()
+                .min(if compact { 360.0 } else { 640.0 })
+                .max(160.0);
+            let max_h = if compact { 180.0 } else { 320.0 };
+            ui.add(
+                egui::Image::new(tex)
+                    .max_size(egui::vec2(max_w, max_h))
+                    .maintain_aspect_ratio(true),
+            );
+        } else {
+            ui.weak("Waiting for first captured frame...");
+        }
+    });
+
+    actions
+}
+
 /// Render a compact colored compatibility badge for an enumerated window source.
 pub fn window_compatibility_badge(ui: &mut egui::Ui, compat: WindowCompatibility) {
     let (ok, warn, err, _) = semantic_colors(ui);
@@ -213,18 +384,19 @@ pub fn render_active_view(
     snapshot: &AppSnapshot,
     settings: &mut AppSettings,
     sources_ui: &mut SourcesUiState,
+    preview_presenter: &PreviewPresenter,
 ) -> Vec<UiAction> {
     let mut actions = Vec::new();
 
     egui::CentralPanel::default().show(ui, |ui| match current_view {
         NavView::Dashboard => {
-            actions.extend(dashboard::render(ui, snapshot, settings));
+            actions.extend(dashboard::render(ui, snapshot, settings, preview_presenter));
         }
         NavView::Settings => {
             actions.extend(settings::render(ui, ctx, snapshot, settings));
         }
         NavView::CaptureSources => {
-            actions.extend(sources::render(ui, snapshot, sources_ui));
+            actions.extend(sources::render(ui, snapshot, sources_ui, preview_presenter));
         }
         NavView::AudioSettings => {
             actions.extend(audio::render(ui, snapshot, settings));
