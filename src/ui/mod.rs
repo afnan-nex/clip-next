@@ -477,6 +477,9 @@ pub fn format_bytes(bytes: u64) -> String {
 
 /// Convert linear amplitude `[0.0, 1.0]` to normalized `[0.0, 1.0]` meter fill over `[-60 dB, 0 dB]`.
 fn linear_to_meter_fraction(linear: f32) -> (f32, f32) {
+    if !linear.is_finite() {
+        return (0.0, -60.0);
+    }
     let clamped = linear.clamp(0.0, 1.0);
     if clamped <= 1e-6 {
         return (0.0, -60.0);
