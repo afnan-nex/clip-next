@@ -118,7 +118,20 @@ Plans:
   3. Unplugging or invalidating an active audio device (`AUDCLNT_E_DEVICE_INVALIDATED`) triggers clean recovery or status reporting without crashing an active recording.
   4. Loopback silence gaps (`AUDCLNT_S_BUFFER_EMPTY` / `AUDCLNT_BUFFERFLAGS_SILENT`) synthesize QPC-paced zeroed frames, mismatched sample rates resample cleanly, and audio/video remain synchronized to the shared monotonic QPC clock.
   5. Recordings cleanly mux all 5 audio output modes (`Combined`, `Separate tracks`, `System only`, `Mic only`, `None`) using independent per-stream named-pipe writers.
-**Plans**: TBD
+**Plans:** 4 plans
+
+Plans:
+**Wave 1**
+- [ ] 05-01-PLAN.md — Add pre-approved audio crates, extend AudioSettings/DTOs, and implement WASAPI endpoint enumeration, lock-free meters, and rubato resampler
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 05-02-PLAN.md — Implement WASAPI loopback & mic MTA capture with AUDCLNT_E_DEVICE_INVALIDATED recovery and QpcAudioPacer silence synthesis
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 05-03-PLAN.md — Extend presets/pipe_writer/RecordingSessionHandle for 5 audio output modes and verify with bundled FFmpeg/FFprobe
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 05-04-PLAN.md — Wire AudioCaptureManager into coordinator and implement Audio view plus compact meters on Recording and Dashboard
 
 ### Phase 6: Target-Size Compression Engine & Recording History Metadata
 **Goal**: Inspect source videos with FFprobe, compute overhead-adjusted target bitrates, execute asynchronous two-pass or multipass compression across 4 modes into MP4, MKV, or WebM with size verification, and persist independent recording history metadata.
