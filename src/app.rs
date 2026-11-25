@@ -7,6 +7,7 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio_util::sync::CancellationToken;
 
 use crate::capture::enumeration::EnumerationResult;
+use crate::capture::{CaptureManagerHandle, PreviewSlot};
 use crate::encoder::discovery;
 use crate::storage::{self, AppPaths, AppSettings, DEFAULT_MIN_FREE_BYTES};
 use crate::ui::{self, SourcesUiState, UiAction};
@@ -26,6 +27,7 @@ pub(crate) enum CoordinatorCommand {
 pub struct UniversalRecorderApp {
     cmd_tx: Sender<CoordinatorCommand>,
     snapshot: Arc<RwLock<AppSnapshot>>,
+    preview_slot: Arc<PreviewSlot>,
     current_view: NavView,
     settings: AppSettings,
     sources_ui: SourcesUiState,
@@ -71,12 +73,16 @@ impl UniversalRecorderApp {
         ui_ctx_slot: Arc<OnceLock<egui::Context>>,
     ) -> anyhow::Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<CoordinatorCommand>(32);
-        let snapshot = Arc::new(RwLock::new(Self::initial_snapshot(&paths)));
+        let mut initial = Self::initial_snapshot(&paths);
+        initial.preview_enabled = settings.advanced.preview_enabled;
+        let snapshot = Arc::new(RwLock::new(initial));
+        let preview_slot = Arc::new(PreviewSlot::new(settings.advanced.preview_enabled));
         let cancel_token = CancellationToken::new();
 
         let worker_paths = paths;
         let worker_settings = settings.clone();
         let worker_snapshot = Arc::clone(&snapshot);
+        let worker_preview_slot = Arc::clone(&preview_slot);
         let worker_cancel = cancel_token.clone();
         let worker_handle = thread::Builder::new()
             .name("ur-mta-worker".to_string())
@@ -117,6 +123,7 @@ impl UniversalRecorderApp {
                     worker_settings,
                     cmd_rx,
                     worker_snapshot,
+                    worker_preview_slot,
                     ui_ctx_slot,
                     worker_cancel,
                 ));
@@ -125,6 +132,7 @@ impl UniversalRecorderApp {
         Ok(Self {
             cmd_tx,
             snapshot,
+            preview_slot,
             current_view: NavView::Dashboard,
             settings,
             sources_ui: SourcesUiState::default(),
@@ -147,6 +155,12 @@ impl UniversalRecorderApp {
             UiAction::SelectSource(source) => {
                 Some(CoordinatorCommand::Ui(UiCommand::SelectSource(source)))
             }
+            UiAction::SetPreviewEnabled(enabled) => {
+                Some(CoordinatorCommand::Ui(UiCommand::SetPreviewEnabled(enabled)))
+            }
+            UiAction::RestoreMinimizedWindow(id) => Some(CoordinatorCommand::Ui(
+                UiCommand::RestoreMinimizedWindow(id),
+            )),
             UiAction::SelectView(_) => None,
         }
     }
@@ -198,6 +212,27 @@ impl UniversalRecorderApp {
                     {
                         tracing::warn!(
                             "Coordinator command channel full or disconnected; dropping SelectSource"
+                        );
+                    }
+                }
+                UiAction::SetPreviewEnabled(enabled) => {
+                    self.settings.advanced.preview_enabled = enabled;
+                    if let Some(cmd) = Self::translate_action(UiAction::SetPreviewEnabled(enabled))
+                        && self.cmd_tx.try_send(cmd).is_err()
+                    {
+                        tracing::warn!(
+                            "Coordinator command channel full or disconnected; dropping SetPreviewEnabled"
+                        );
+                    }
+                    self.pending_save = Some(Box::new(self.settings.clone()));
+                }
+                UiAction::RestoreMinimizedWindow(id) => {
+                    if let Some(cmd) =
+                        Self::translate_action(UiAction::RestoreMinimizedWindow(id))
+                        && self.cmd_tx.try_send(cmd).is_err()
+                    {
+                        tracing::warn!(
+                            "Coordinator command channel full or disconnected; dropping RestoreMinimizedWindow"
                         );
                     }
                 }
@@ -294,12 +329,16 @@ async fn run_coordinator_loop(
     initial_settings: AppSettings,
     mut cmd_rx: Receiver<CoordinatorCommand>,
     snapshot: Arc<RwLock<AppSnapshot>>,
+    preview_slot: Arc<PreviewSlot>,
     ui_ctx_slot: Arc<OnceLock<egui::Context>>,
     cancel_token: CancellationToken,
 ) {
+    let mut current_settings = initial_settings;
+    let mut active_capture: Option<CaptureManagerHandle> = None;
+
     // 1. Startup output directory validation
     run_disk_validation(
-        &initial_settings.recording.output_directory,
+        &current_settings.recording.output_directory,
         &snapshot,
         &ui_ctx_slot,
     );
@@ -345,20 +384,69 @@ async fn run_coordinator_loop(
                 }
             }
             CoordinatorCommand::Ui(UiCommand::SelectSource(source)) => {
+                if let Some(mut handle) = active_capture.take() {
+                    handle.stop();
+                }
+                preview_slot.clear();
+
                 if let Ok(mut guard) = snapshot.write() {
-                    guard.selected_source = Some(source);
+                    guard.selected_source = Some(source.clone());
                     guard.selected_window_missing = false;
+                    guard.capture_status = CaptureStatus::Available;
+                    guard.capture_metrics = CaptureMetrics::default();
+                }
+
+                if current_settings.advanced.preview_enabled {
+                    preview_slot.set_enabled(true);
+                    active_capture = Some(CaptureManagerHandle::start(
+                        source,
+                        current_settings.recording.cursor_visible,
+                        Arc::clone(&preview_slot),
+                        Arc::clone(&snapshot),
+                        Arc::clone(&ui_ctx_slot),
+                    ));
                 }
                 notify_ui(&ui_ctx_slot);
             }
             CoordinatorCommand::Ui(UiCommand::SetPreviewEnabled(enabled)) => {
-                if let Ok(mut guard) = snapshot.write() {
-                    guard.preview_enabled = enabled;
+                current_settings.advanced.preview_enabled = enabled;
+                preview_slot.set_enabled(enabled);
+
+                let current_source = snapshot
+                    .read()
+                    .ok()
+                    .and_then(|g| g.selected_source.clone());
+
+                if !enabled {
+                    if let Some(mut handle) = active_capture.take() {
+                        handle.stop();
+                    }
+                    preview_slot.clear();
+                    if let Ok(mut guard) = snapshot.write() {
+                        guard.preview_enabled = false;
+                        guard.capture_status = CaptureStatus::Available;
+                        guard.capture_metrics = CaptureMetrics::default();
+                    }
+                } else {
+                    if let Ok(mut guard) = snapshot.write() {
+                        guard.preview_enabled = true;
+                    }
+                    if active_capture.is_none()
+                        && let Some(source) = current_source
+                    {
+                        active_capture = Some(CaptureManagerHandle::start(
+                            source,
+                            current_settings.recording.cursor_visible,
+                            Arc::clone(&preview_slot),
+                            Arc::clone(&snapshot),
+                            Arc::clone(&ui_ctx_slot),
+                        ));
+                    }
                 }
                 notify_ui(&ui_ctx_slot);
             }
-            CoordinatorCommand::Ui(UiCommand::RestoreMinimizedWindow(_window_id)) => {
-                // Handled in Wave 3 coordinator integration.
+            CoordinatorCommand::Ui(UiCommand::RestoreMinimizedWindow(window_id)) => {
+                crate::capture::restore_minimized_window(window_id);
             }
             CoordinatorCommand::Ui(UiCommand::ValidateOutputDir(dir)) => {
                 run_disk_validation(&dir, &snapshot, &ui_ctx_slot);
@@ -376,6 +464,12 @@ async fn run_coordinator_loop(
                 }
             }
             CoordinatorCommand::SaveSettings(new_settings) => {
+                current_settings = (*new_settings).clone();
+                preview_slot.set_enabled(current_settings.advanced.preview_enabled);
+                if let Ok(mut guard) = snapshot.write() {
+                    guard.preview_enabled = current_settings.advanced.preview_enabled;
+                }
+
                 let settings_path = paths.config_dir().join("settings.json");
                 match storage::save_atomic(&settings_path, &new_settings) {
                     Ok(()) => {
@@ -400,6 +494,10 @@ async fn run_coordinator_loop(
                 );
             }
         }
+    }
+
+    if let Some(mut handle) = active_capture.take() {
+        handle.stop();
     }
 }
 
@@ -666,6 +764,9 @@ mod tests {
         assert_eq!(cloned.temp_dir, paths.temp_dir());
         assert_eq!(cloned.ffmpeg_path, paths.ffmpeg_exe());
         assert_eq!(cloned.ffprobe_path, paths.ffprobe_exe());
+        assert_eq!(cloned.capture_status, CaptureStatus::Available);
+        assert!(cloned.preview_enabled);
+        assert_eq!(cloned.capture_metrics, CaptureMetrics::default());
     }
 
     #[test]
@@ -685,6 +786,8 @@ mod tests {
             UiAction::SaveSettings(Box::new(settings.clone())),
             UiAction::RefreshSources,
             UiAction::SelectSource(selected.clone()),
+            UiAction::SetPreviewEnabled(false),
+            UiAction::RestoreMinimizedWindow(WindowId(777)),
         ];
 
         for action in actions {
@@ -712,6 +815,14 @@ mod tests {
         assert_eq!(
             rx.try_recv().expect("recv 5"),
             CoordinatorCommand::Ui(UiCommand::SelectSource(selected))
+        );
+        assert_eq!(
+            rx.try_recv().expect("recv 6"),
+            CoordinatorCommand::Ui(UiCommand::SetPreviewEnabled(false))
+        );
+        assert_eq!(
+            rx.try_recv().expect("recv 7"),
+            CoordinatorCommand::Ui(UiCommand::RestoreMinimizedWindow(WindowId(777)))
         );
     }
 

@@ -28,6 +28,8 @@ pub enum UiAction {
     SelectView(NavView),
     RefreshSources,
     SelectSource(SelectedSource),
+    SetPreviewEnabled(bool),
+    RestoreMinimizedWindow(crate::utils::WindowId),
 }
 
 /// UI-thread state for Capture Sources filtering, auto-refresh, and bounded icon texture caching.
