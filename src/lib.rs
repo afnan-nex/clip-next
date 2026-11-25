@@ -1,5 +1,6 @@
 pub mod encoder;
 pub mod storage;
+pub mod ui;
 pub mod utils;
 
 use std::sync::{Arc, OnceLock};
