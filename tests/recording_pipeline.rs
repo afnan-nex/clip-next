@@ -1,15 +1,58 @@
+use std::os::windows::process::CommandExt;
 use std::process::Command;
+use std::time::Duration;
 
 use serde_json::Value;
 use tempfile::TempDir;
 
 use universal_recorder::capture::backend::RawCaptureFrame;
 use universal_recorder::recorder::{
-    NamedPipeVideoWriter, QpcCfrPacer, RecordingFrameSlot, compute_target_dimensions,
-    normalize_bgra_frame,
+    NamedPipeVideoWriter, QpcCfrPacer, RecordingFrameSlot, RecordingSessionConfig,
+    RecordingSessionHandle, RecordingState, compute_target_dimensions, normalize_bgra_frame,
 };
-use universal_recorder::storage::AppPaths;
-use universal_recorder::utils::ActiveBackend;
+use universal_recorder::storage::{AppPaths, RecordingSettings};
+use universal_recorder::utils::{ActiveBackend, QpcClock};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn synthetic_bgra_frame(width: u32, height: u32, blue_seed: u8, qpc_hns: u64) -> RawCaptureFrame {
+    let mut bgra = vec![0u8; (width * height * 4) as usize];
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px[0] = blue_seed;
+        px[1] = 140;
+        px[2] = 210;
+        px[3] = 255;
+    }
+    RawCaptureFrame {
+        width,
+        height,
+        bgra,
+        qpc_hns,
+        backend: ActiveBackend::Wgc,
+    }
+}
+
+fn ffprobe_json(ffprobe_exe: &std::path::Path, media_path: &std::path::Path) -> Value {
+    let probe = Command::new(ffprobe_exe)
+        .args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(media_path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .expect("ffprobe execution");
+    assert!(
+        probe.status.success(),
+        "ffprobe failed for {}",
+        media_path.display()
+    );
+    serde_json::from_slice(&probe.stdout).expect("valid ffprobe json")
+}
 
 #[tokio::test]
 async fn bundled_ffmpeg_named_pipe_bgra_records_playable_mp4() {
@@ -137,4 +180,214 @@ async fn bundled_ffmpeg_named_pipe_bgra_records_playable_mp4() {
     assert_eq!(streams[0]["width"], pipe_w);
     assert_eq!(streams[0]["height"], pipe_h);
     assert_eq!(streams[0]["color_space"], "bt709");
+}
+
+#[tokio::test]
+async fn mkv_session_supports_pause_resume_and_clean_atomic_finalization() {
+    let paths = AppPaths::resolve().expect("resolve bundled ffmpeg/ffprobe");
+    let temp_dir = TempDir::new().expect("tempdir");
+
+    let settings = RecordingSettings {
+        format: "mkv".to_owned(),
+        video_codec: "h264".to_owned(),
+        fps: 15,
+        quality_preset: "balanced".to_owned(),
+        output_directory: temp_dir.path().to_path_buf(),
+        ..Default::default()
+    };
+
+    let mut cfg = RecordingSessionConfig::new(
+        paths.ffmpeg_exe().to_path_buf(),
+        settings,
+        "software".to_owned(),
+        5,
+        None,
+        320,
+        240,
+    );
+    cfg.min_free_bytes = 1024;
+
+    let mut handle = RecordingSessionHandle::start(cfg)
+        .await
+        .expect("MKV RecordingSessionHandle::start must succeed");
+    assert_eq!(handle.status().telemetry.state, RecordingState::Recording);
+
+    let slot = handle.frame_slot();
+    let clock = QpcClock::new();
+
+    // Record ~350ms active
+    for i in 0..6u8 {
+        slot.push_latest(synthetic_bgra_frame(320, 240, i.wrapping_mul(30), clock.now_hns()));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    // Pause for ~400ms; active elapsed_ms must not advance during pause
+    handle.pause().expect("pause");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(handle.status().telemetry.state, RecordingState::Paused);
+    let elapsed_at_pause = handle.status().telemetry.elapsed_ms;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let elapsed_near_resume = handle.status().telemetry.elapsed_ms;
+    assert!(
+        elapsed_near_resume.saturating_sub(elapsed_at_pause) < 100,
+        "elapsed_ms must freeze while paused (before={elapsed_at_pause}, after={elapsed_near_resume})"
+    );
+
+    // Resume for ~350ms
+    handle.resume().expect("resume");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(handle.status().telemetry.state, RecordingState::Recording);
+    for i in 6..12u8 {
+        slot.push_latest(synthetic_bgra_frame(320, 240, i.wrapping_mul(30), clock.now_hns()));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    let final_status = handle.stop().await;
+    assert_eq!(final_status.telemetry.state, RecordingState::Completed);
+    let output_path = final_status
+        .telemetry
+        .output_path
+        .expect("output_path must be populated");
+    assert!(output_path.is_file());
+    assert_eq!(output_path.extension().and_then(|e| e.to_str()), Some("mkv"));
+
+    // Ensure no leftover .part.mkv files remain after clean completion
+    let has_part = std::fs::read_dir(temp_dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().contains(".part."));
+    assert!(!has_part, "clean stop must atomically rename .part.mkv");
+
+    let json = ffprobe_json(paths.ffprobe_exe(), &output_path);
+    let streams = json["streams"].as_array().expect("streams array");
+    assert_eq!(streams[0]["codec_type"], "video");
+    assert_eq!(streams[0]["codec_name"], "h264");
+}
+
+#[tokio::test]
+async fn startup_hw_encoder_failure_falls_back_to_software_libx264() {
+    let paths = AppPaths::resolve().expect("resolve bundled ffmpeg/ffprobe");
+    let temp_dir = TempDir::new().expect("tempdir");
+
+    let settings = RecordingSettings {
+        format: "mp4".to_owned(),
+        video_codec: "h264".to_owned(),
+        fps: 15,
+        output_directory: temp_dir.path().to_path_buf(),
+        ..Default::default()
+    };
+
+    let mut cfg = RecordingSessionConfig::new(
+        paths.ffmpeg_exe().to_path_buf(),
+        settings,
+        "auto".to_owned(),
+        5,
+        None,
+        320,
+        240,
+    );
+    cfg.min_free_bytes = 1024;
+    cfg.encoder_chain_override = Some(vec!["bogus_nvenc".to_owned(), "libx264".to_owned()]);
+
+    let mut handle = RecordingSessionHandle::start(cfg)
+        .await
+        .expect("startup fallback to libx264 must succeed");
+
+    let slot = handle.frame_slot();
+    let clock = QpcClock::new();
+    for i in 0..10u8 {
+        slot.push_latest(synthetic_bgra_frame(320, 240, i * 25, clock.now_hns()));
+        tokio::time::sleep(Duration::from_millis(65)).await;
+    }
+
+    let status = handle.status();
+    assert_eq!(status.telemetry.state, RecordingState::Recording);
+    assert_eq!(status.telemetry.active_encoder.as_deref(), Some("libx264"));
+    let notice = status
+        .telemetry
+        .notice
+        .expect("fallback notice must be populated");
+    assert!(
+        notice.contains("bogus_nvenc") && notice.contains("libx264"),
+        "unexpected notice: {notice}"
+    );
+
+    let final_status = handle.stop().await;
+    assert_eq!(final_status.telemetry.state, RecordingState::Completed);
+    let output_path = final_status.telemetry.output_path.expect("output_path");
+    assert!(output_path.is_file());
+    let json = ffprobe_json(paths.ffprobe_exe(), &output_path);
+    assert_eq!(json["streams"][0]["codec_name"], "h264");
+}
+
+#[tokio::test]
+async fn unexpected_ffmpeg_kill_preserves_and_recovers_playable_mkv() {
+    let paths = AppPaths::resolve().expect("resolve bundled ffmpeg/ffprobe");
+    let temp_dir = TempDir::new().expect("tempdir");
+
+    let settings = RecordingSettings {
+        format: "mkv".to_owned(),
+        video_codec: "h264".to_owned(),
+        fps: 15,
+        output_directory: temp_dir.path().to_path_buf(),
+        ..Default::default()
+    };
+
+    let mut cfg = RecordingSessionConfig::new(
+        paths.ffmpeg_exe().to_path_buf(),
+        settings,
+        "software".to_owned(),
+        5,
+        None,
+        320,
+        240,
+    );
+    cfg.min_free_bytes = 1024;
+
+    let mut handle = RecordingSessionHandle::start(cfg)
+        .await
+        .expect("MKV RecordingSessionHandle::start must succeed");
+    let slot = handle.frame_slot();
+    let clock = QpcClock::new();
+
+    // Stream enough frames (~2.2s, > 1 GOP of 30 frames) so FFmpeg flushes MKV clusters to disk.
+    for i in 0..34u8 {
+        slot.push_latest(synthetic_bgra_frame(320, 240, i.wrapping_mul(7), clock.now_hns()));
+        tokio::time::sleep(Duration::from_millis(65)).await;
+    }
+
+    let pid = handle.ffmpeg_pid().expect("ffmpeg child PID must be active");
+    let kill_status = Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .expect("taskkill execution");
+    assert!(
+        kill_status.status.success(),
+        "taskkill failed: {}",
+        String::from_utf8_lossy(&kill_status.stderr)
+    );
+
+    // Wait for session loop to detect unexpected exit, run Recovering, and finish.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !handle.is_finished() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(handle.is_finished(), "session must finish after FFmpeg kill");
+
+    let final_status = handle.stop().await;
+    let recovered = final_status
+        .recovery_file_path
+        .expect("recovery_file_path must point to recovered or preserved MKV");
+    assert!(recovered.is_file(), "recovered/preserved MKV must exist on disk");
+
+    if final_status.telemetry.state == RecordingState::Completed {
+        let json = ffprobe_json(paths.ffprobe_exe(), &recovered);
+        let streams = json["streams"].as_array().expect("streams array");
+        assert!(!streams.is_empty(), "recovered MKV must have a valid video stream");
+        assert_eq!(streams[0]["codec_type"], "video");
+    } else {
+        assert_eq!(final_status.telemetry.state, RecordingState::Failed);
+        assert!(final_status.telemetry.error.is_some());
+    }
 }

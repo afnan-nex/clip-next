@@ -249,6 +249,28 @@ impl NamedPipeVideoWriter {
             return Err(format!("{err}{tail_msg}"));
         }
 
+        // Brief post-connect health check: FFmpeg validates output encoders (e.g. NVENC/QSV/AMF)
+        // right after opening the input pipe and may exit immediately on init failure.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if let Ok(Some(status)) = child.try_wait() {
+            if let Some(t) = stdout_task {
+                let _ = t.await;
+            }
+            if let Some(t) = stderr_task {
+                let _ = t.await;
+            }
+            let tail = snapshot_stderr(&stderr_lines);
+            let tail_msg = if tail.is_empty() {
+                String::new()
+            } else {
+                format!(" | stderr: {}", tail.join(" | "))
+            };
+            return Err(format!(
+                "ffmpeg.exe exited immediately after pipe connect (exit code {:?}){tail_msg}",
+                status.code()
+            ));
+        }
+
         let queue = BoundedPipeQueue::new(frame_queue_limit);
         let frames_written = Arc::new(AtomicU64::new(0));
         let bytes_written = Arc::new(AtomicU64::new(0));
@@ -300,6 +322,11 @@ impl NamedPipeVideoWriter {
     /// Total frames dropped in the bounded queue.
     pub fn dropped_frames(&self) -> u64 {
         self.queue.dropped_frames()
+    }
+
+    /// OS process ID of the active `ffmpeg.exe` child, if still running.
+    pub fn ffmpeg_pid(&self) -> Option<u32> {
+        self.child.as_ref().and_then(|c| c.id())
     }
 
     /// Checks whether FFmpeg has exited unexpectedly while still recording.

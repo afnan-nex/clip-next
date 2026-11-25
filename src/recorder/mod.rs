@@ -4,6 +4,18 @@ pub mod presets;
 pub mod recovery;
 pub mod state;
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle as StdJoinHandle;
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::storage::{RecordingSettings, validate_output_directory};
+use crate::utils::{DiscoveryReport, QpcClock};
+
 pub use pacer::{
     MAX_FPS, MIN_FPS, QpcCfrPacer, RecordingFrameSlot, compute_target_dimensions,
     ensure_even_dimension, normalize_bgra_frame, validate_fps,
@@ -19,3 +31,593 @@ pub use recovery::{
     allocate_unique_recording_paths_with_stem, finalize_atomic_rename, recover_partial_recording,
 };
 pub use state::{QualityPreset, RecordingState, RecordingTelemetry};
+
+const DEFAULT_MIN_FREE_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Configuration required to start a `RecordingSessionHandle`.
+#[derive(Debug, Clone)]
+pub struct RecordingSessionConfig {
+    pub ffmpeg_exe: PathBuf,
+    pub settings: RecordingSettings,
+    pub hardware_encoding: String,
+    pub frame_queue_limit: usize,
+    pub discovery: Option<DiscoveryReport>,
+    pub source_width: u32,
+    pub source_height: u32,
+    /// Optional explicit encoder chain override (useful for testing HW->SW fallback).
+    pub encoder_chain_override: Option<Vec<String>>,
+    /// Minimum free disk space required before starting.
+    pub min_free_bytes: u64,
+}
+
+impl RecordingSessionConfig {
+    /// Creates a session configuration with default 100 MiB free-space threshold.
+    pub fn new(
+        ffmpeg_exe: PathBuf,
+        settings: RecordingSettings,
+        hardware_encoding: String,
+        frame_queue_limit: usize,
+        discovery: Option<DiscoveryReport>,
+        source_width: u32,
+        source_height: u32,
+    ) -> Self {
+        Self {
+            ffmpeg_exe,
+            settings,
+            hardware_encoding,
+            frame_queue_limit,
+            discovery,
+            source_width,
+            source_height,
+            encoder_chain_override: None,
+            min_free_bytes: DEFAULT_MIN_FREE_BYTES,
+        }
+    }
+}
+
+/// Live status published by `RecordingSessionHandle` for `AppSnapshot` and tests.
+#[derive(Debug, Clone, Default)]
+pub struct RecordingSessionStatus {
+    pub telemetry: RecordingTelemetry,
+    pub recovery_file_path: Option<PathBuf>,
+    pub can_retry_software: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SessionCommand {
+    Pause,
+    Resume,
+    Stop,
+}
+
+/// Orchestrates the 9-state recording lifecycle, `QpcCfrPacer`, `NamedPipeVideoWriter`,
+/// startup HW->SW fallback, atomic finalization, and crash recovery (`REC-01`..`REC-04`).
+pub struct RecordingSessionHandle {
+    frame_slot: Arc<RecordingFrameSlot>,
+    status: Arc<Mutex<RecordingSessionStatus>>,
+    paused_flag: Arc<AtomicBool>,
+    ffmpeg_pid: Arc<AtomicU32>,
+    cmd_tx: mpsc::UnboundedSender<SessionCommand>,
+    session_task: Option<JoinHandle<()>>,
+}
+
+impl RecordingSessionHandle {
+    /// Validate storage/settings, resolve encoder chain (with automatic startup HW->SW fallback),
+    /// spawn `NamedPipeVideoWriter` + `ur-pacer` thread, and enter `RecordingState::Recording`.
+    pub async fn start(config: RecordingSessionConfig) -> Result<Self, String> {
+        let container = ContainerFormat::from_setting(&config.settings.format);
+        let codec = VideoCodec::from_setting(&config.settings.video_codec);
+        validate_container_codec(container, codec)?;
+
+        let disk_status = validate_output_directory(
+            &config.settings.output_directory,
+            config.min_free_bytes,
+        )
+        .map_err(|err| err.to_string())?;
+        if !disk_status.writable {
+            return Err(disk_status.message);
+        }
+        if !disk_status.sufficient {
+            return Err(disk_status.message);
+        }
+
+        let fps = validate_fps(config.settings.fps);
+        let pipe_w = ensure_even_dimension(config.source_width);
+        let pipe_h = ensure_even_dimension(config.source_height);
+        let (out_w, out_h) =
+            compute_target_dimensions(pipe_w, pipe_h, &config.settings.resolution);
+        let quality_preset = QualityPreset::from_setting(&config.settings.quality_preset);
+
+        let paths = allocate_unique_recording_paths(
+            &config.settings.output_directory,
+            container.extension(),
+        )
+        .map_err(|err| format!("Failed to allocate unique recording path: {err}"))?;
+
+        let encoder_chain = match config.encoder_chain_override {
+            Some(chain) if !chain.is_empty() => chain,
+            _ => resolve_encoder_chain(
+                config.discovery.as_ref(),
+                codec,
+                &config.hardware_encoding,
+            ),
+        };
+
+        let mut selected_writer: Option<NamedPipeVideoWriter> = None;
+        let mut active_encoder = String::new();
+        let mut startup_notice: Option<String> = None;
+        let mut last_startup_err = String::new();
+        let mut remaining_encoders: Vec<String> = Vec::new();
+
+        for (idx, encoder_id) in encoder_chain.iter().enumerate() {
+            let encode_cfg = RecordingEncodeConfig {
+                encoder_id,
+                container,
+                codec,
+                quality_preset,
+                custom_crf: config.settings.custom_crf,
+                custom_bitrate_kbps: config.settings.custom_bitrate_kbps,
+                fps,
+                pipe_w,
+                pipe_h,
+                out_w,
+                out_h,
+                output_path: &paths.part_path,
+            };
+            let output_args = build_ffmpeg_output_args(&encode_cfg)?;
+
+            match NamedPipeVideoWriter::start(
+                &config.ffmpeg_exe,
+                pipe_w,
+                pipe_h,
+                fps,
+                config.frame_queue_limit,
+                output_args,
+            )
+            .await
+            {
+                Ok(writer) => {
+                    if idx > 0 {
+                        let failed_id = &encoder_chain[idx - 1];
+                        let notice = format!(
+                            "Hardware encoder '{failed_id}' failed at startup; fell back to '{encoder_id}'"
+                        );
+                        tracing::warn!(
+                            failed_encoder = %failed_id,
+                            fallback_encoder = %encoder_id,
+                            reason = %last_startup_err,
+                            "Startup encoder fallback activated"
+                        );
+                        startup_notice = Some(notice);
+                    }
+                    active_encoder = encoder_id.clone();
+                    remaining_encoders = encoder_chain[idx + 1..].to_vec();
+                    selected_writer = Some(writer);
+                    break;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        encoder = %encoder_id,
+                        error = %err,
+                        "Encoder failed during startup"
+                    );
+                    last_startup_err = err;
+                }
+            }
+        }
+
+        let writer = match selected_writer {
+            Some(w) => w,
+            None => {
+                let _ = std::fs::remove_file(&paths.part_path);
+                return Err(format!(
+                    "All configured encoders failed to start: {last_startup_err}"
+                ));
+            }
+        };
+
+        let mut initial_state = RecordingState::Idle;
+        let _ = initial_state.transition_to(RecordingState::Initializing);
+        let _ = initial_state.transition_to(RecordingState::Recording);
+
+        let ffmpeg_pid = Arc::new(AtomicU32::new(writer.ffmpeg_pid().unwrap_or(0)));
+        let frame_slot = Arc::new(RecordingFrameSlot::new());
+        let pipe_queue_slot = Arc::new(Mutex::new(writer.queue()));
+        let paused_flag = Arc::new(AtomicBool::new(false));
+        let pacer_stop = Arc::new(AtomicBool::new(false));
+
+        let status = Arc::new(Mutex::new(RecordingSessionStatus {
+            telemetry: RecordingTelemetry {
+                state: initial_state,
+                elapsed_ms: 0,
+                encoded_fps: 0.0,
+                dropped_frames: 0,
+                bytes_written: 0,
+                active_encoder: Some(active_encoder.clone()),
+                output_path: None,
+                notice: startup_notice,
+                error: None,
+            },
+            recovery_file_path: None,
+            can_retry_software: false,
+        }));
+
+        let pacer_thread = spawn_pacer_thread(
+            fps,
+            pipe_w,
+            pipe_h,
+            Arc::clone(&frame_slot),
+            Arc::clone(&pipe_queue_slot),
+            Arc::clone(&paused_flag),
+            Arc::clone(&pacer_stop),
+            Arc::clone(&status),
+        )?;
+
+        let fallback_ctx = FallbackRuntimeContext {
+            settings: config.settings.clone(),
+            container,
+            codec,
+            quality_preset,
+            fps,
+            pipe_w,
+            pipe_h,
+            out_w,
+            out_h,
+            frame_queue_limit: config.frame_queue_limit,
+            remaining_encoders,
+        };
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let session_task = tokio::spawn(run_session_loop(
+            writer,
+            config.ffmpeg_exe,
+            config.settings.output_directory,
+            active_encoder,
+            paths,
+            fallback_ctx,
+            pipe_queue_slot,
+            paused_flag.clone(),
+            pacer_stop,
+            pacer_thread,
+            ffmpeg_pid.clone(),
+            status.clone(),
+            cmd_rx,
+        ));
+
+        Ok(Self {
+            frame_slot,
+            status,
+            paused_flag,
+            ffmpeg_pid,
+            cmd_tx,
+            session_task: Some(session_task),
+        })
+    }
+
+    /// Capacity-1 non-blocking frame slot for `CaptureManagerHandle` or test producers.
+    pub fn frame_slot(&self) -> Arc<RecordingFrameSlot> {
+        Arc::clone(&self.frame_slot)
+    }
+
+    /// Non-blocking snapshot of current recording telemetry and recovery metadata.
+    pub fn status(&self) -> RecordingSessionStatus {
+        self.status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// OS process ID of the active `ffmpeg.exe` child (0 if already exited).
+    pub fn ffmpeg_pid(&self) -> Option<u32> {
+        let pid = self.ffmpeg_pid.load(Ordering::Acquire);
+        if pid == 0 { None } else { Some(pid) }
+    }
+
+    /// Returns `true` once the session has reached `Completed` or `Failed`.
+    pub fn is_finished(&self) -> bool {
+        let state = self.status().telemetry.state;
+        matches!(state, RecordingState::Completed | RecordingState::Failed)
+    }
+
+    /// Pause recording (freezes CFR pacer emission and begins accumulating QPC pause offset).
+    pub fn pause(&self) -> Result<(), String> {
+        self.paused_flag.store(true, Ordering::Release);
+        self.cmd_tx
+            .send(SessionCommand::Pause)
+            .map_err(|_| "Recording session is no longer active".to_owned())
+    }
+
+    /// Resume recording (accumulates paused QPC duration and resumes continuous timestamps).
+    pub fn resume(&self) -> Result<(), String> {
+        self.paused_flag.store(false, Ordering::Release);
+        self.cmd_tx
+            .send(SessionCommand::Resume)
+            .map_err(|_| "Recording session is no longer active".to_owned())
+    }
+
+    /// Request clean stop, close named pipe (EOF), finalize atomic rename, and return final status.
+    pub async fn stop(&mut self) -> RecordingSessionStatus {
+        let _ = self.cmd_tx.send(SessionCommand::Stop);
+        if let Some(task) = self.session_task.take() {
+            let _ = task.await;
+        }
+        self.status()
+    }
+}
+
+struct FallbackRuntimeContext {
+    settings: RecordingSettings,
+    container: ContainerFormat,
+    codec: VideoCodec,
+    quality_preset: QualityPreset,
+    fps: u32,
+    pipe_w: u32,
+    pipe_h: u32,
+    out_w: u32,
+    out_h: u32,
+    frame_queue_limit: usize,
+    remaining_encoders: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_pacer_thread(
+    fps: u32,
+    pipe_w: u32,
+    pipe_h: u32,
+    frame_slot: Arc<RecordingFrameSlot>,
+    pipe_queue_slot: Arc<Mutex<BoundedPipeQueue>>,
+    paused_flag: Arc<AtomicBool>,
+    pacer_stop: Arc<AtomicBool>,
+    status: Arc<Mutex<RecordingSessionStatus>>,
+) -> Result<StdJoinHandle<()>, String> {
+    std::thread::Builder::new()
+        .name("ur-pacer".to_owned())
+        .spawn(move || {
+            let clock = QpcClock::new();
+            let mut pacer = QpcCfrPacer::new(fps, clock.now_hns());
+            let mut scratch = Vec::new();
+            let mut was_paused = false;
+
+            while !pacer_stop.load(Ordering::Acquire) {
+                let now_hns = clock.now_hns();
+                let is_paused = paused_flag.load(Ordering::Acquire);
+                if is_paused && !was_paused {
+                    pacer.pause(now_hns);
+                    was_paused = true;
+                } else if !is_paused && was_paused {
+                    pacer.resume(now_hns);
+                    was_paused = false;
+                }
+
+                if let Some(frame) = pacer.poll_tick(now_hns, &frame_slot) {
+                    let normalized = normalize_bgra_frame(&frame, pipe_w, pipe_h, &mut scratch);
+                    if let Ok(queue_guard) = pipe_queue_slot.lock() {
+                        let _ = queue_guard.push_drop_oldest(normalized.to_vec());
+                    }
+                }
+
+                if let Ok(mut guard) = status.lock() {
+                    guard.telemetry.elapsed_ms = pacer.active_elapsed_ms(now_hns);
+                }
+
+                let sleep_dur = pacer
+                    .time_until_next_tick(clock.now_hns())
+                    .min(Duration::from_millis(10));
+                if !sleep_dur.is_zero() {
+                    std::thread::sleep(sleep_dur);
+                }
+            }
+        })
+        .map_err(|err| format!("Failed to spawn ur-pacer thread: {err}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_session_loop(
+    mut writer: NamedPipeVideoWriter,
+    ffmpeg_exe: PathBuf,
+    output_dir: PathBuf,
+    mut active_encoder: String,
+    paths: RecordingFilePaths,
+    mut fallback_ctx: FallbackRuntimeContext,
+    pipe_queue_slot: Arc<Mutex<BoundedPipeQueue>>,
+    paused_flag: Arc<AtomicBool>,
+    pacer_stop: Arc<AtomicBool>,
+    pacer_thread: StdJoinHandle<()>,
+    ffmpeg_pid: Arc<AtomicU32>,
+    status: Arc<Mutex<RecordingSessionStatus>>,
+    mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
+) {
+    let container = fallback_ctx.container;
+    let mut poll_interval = tokio::time::interval(Duration::from_millis(50));
+    let mut stop_requested = false;
+
+    loop {
+        tokio::select! {
+            Some(cmd) = cmd_rx.recv() => {
+                match cmd {
+                    SessionCommand::Pause => {
+                        paused_flag.store(true, Ordering::Release);
+                        transition_status_state(&status, RecordingState::Paused);
+                    }
+                    SessionCommand::Resume => {
+                        paused_flag.store(false, Ordering::Release);
+                        transition_status_state(&status, RecordingState::Recording);
+                    }
+                    SessionCommand::Stop => {
+                        stop_requested = true;
+                        break;
+                    }
+                }
+            }
+            _ = poll_interval.tick() => {
+                let progress = writer.progress_snapshot();
+                let bytes = writer.bytes_written();
+                let dropped = writer.dropped_frames();
+                if let Ok(mut guard) = status.lock() {
+                    guard.telemetry.encoded_fps = progress.encoded_fps;
+                    guard.telemetry.bytes_written = bytes.max(progress.total_size_bytes);
+                    guard.telemetry.dropped_frames = dropped;
+                }
+
+                if let Some(exit_code) = writer.try_poll_exit() {
+                    ffmpeg_pid.store(0, Ordering::Release);
+                    // If FFmpeg failed during encoder init (0 encoded output time) and we have a fallback encoder,
+                    // automatically fall back to the next encoder in the chain (`D-02`).
+                    if progress.out_time_us == 0 && !fallback_ctx.remaining_encoders.is_empty() {
+                        let _ = writer.stop().await;
+                        let _ = std::fs::remove_file(&paths.part_path);
+
+                        let mut restarted = false;
+                        while !fallback_ctx.remaining_encoders.is_empty() {
+                            let next_encoder = fallback_ctx.remaining_encoders.remove(0);
+                            let encode_cfg = RecordingEncodeConfig {
+                                encoder_id: &next_encoder,
+                                container: fallback_ctx.container,
+                                codec: fallback_ctx.codec,
+                                quality_preset: fallback_ctx.quality_preset,
+                                custom_crf: fallback_ctx.settings.custom_crf,
+                                custom_bitrate_kbps: fallback_ctx.settings.custom_bitrate_kbps,
+                                fps: fallback_ctx.fps,
+                                pipe_w: fallback_ctx.pipe_w,
+                                pipe_h: fallback_ctx.pipe_h,
+                                out_w: fallback_ctx.out_w,
+                                out_h: fallback_ctx.out_h,
+                                output_path: &paths.part_path,
+                            };
+                            if let Ok(output_args) = build_ffmpeg_output_args(&encode_cfg)
+                                && let Ok(new_writer) = NamedPipeVideoWriter::start(
+                                    &ffmpeg_exe,
+                                    fallback_ctx.pipe_w,
+                                    fallback_ctx.pipe_h,
+                                    fallback_ctx.fps,
+                                    fallback_ctx.frame_queue_limit,
+                                    output_args,
+                                )
+                                .await
+                            {
+                                let notice = format!(
+                                    "Hardware encoder '{active_encoder}' failed at startup; fell back to '{next_encoder}'"
+                                );
+                                tracing::warn!(
+                                    failed_encoder = %active_encoder,
+                                    fallback_encoder = %next_encoder,
+                                    exit_code = ?exit_code,
+                                    "Startup encoder fallback activated after first-frame init failure"
+                                );
+                                if let Ok(mut queue_guard) = pipe_queue_slot.lock() {
+                                    *queue_guard = new_writer.queue();
+                                }
+                                ffmpeg_pid.store(new_writer.ffmpeg_pid().unwrap_or(0), Ordering::Release);
+                                active_encoder = next_encoder.clone();
+                                if let Ok(mut guard) = status.lock() {
+                                    guard.telemetry.active_encoder = Some(next_encoder);
+                                    guard.telemetry.notice = Some(notice);
+                                }
+                                writer = new_writer;
+                                restarted = true;
+                                break;
+                            }
+                        }
+
+                        if restarted {
+                            continue;
+                        }
+                    }
+
+                    tracing::error!(
+                        encoder = %active_encoder,
+                        exit_code = ?exit_code,
+                        partial = %paths.part_path.display(),
+                        "ffmpeg.exe exited unexpectedly during active recording"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    pacer_stop.store(true, Ordering::Release);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = pacer_thread.join();
+    })
+    .await;
+
+    if stop_requested {
+        transition_status_state(&status, RecordingState::Stopping);
+        transition_status_state(&status, RecordingState::Finalizing);
+    }
+
+    let report = writer.stop().await;
+    ffmpeg_pid.store(0, Ordering::Release);
+
+    if stop_requested && report.success && paths.part_path.exists() {
+        match finalize_atomic_rename(&paths.part_path, &paths.final_path) {
+            Ok(actual_path) => {
+                let final_size = std::fs::metadata(&actual_path)
+                    .map(|m| m.len())
+                    .unwrap_or(report.bytes_written);
+                if let Ok(mut guard) = status.lock() {
+                    let _ = guard.telemetry.state.transition_to(RecordingState::Completed);
+                    guard.telemetry.output_path = Some(actual_path);
+                    guard.telemetry.bytes_written = final_size;
+                    guard.telemetry.dropped_frames = report.dropped_frames;
+                }
+                return;
+            }
+            Err(err) => {
+                let msg = format!("Failed to finalize recording rename: {err}");
+                tracing::error!(error = %msg, partial = %paths.part_path.display());
+                if let Ok(mut guard) = status.lock() {
+                    let _ = guard.telemetry.state.transition_to(RecordingState::Failed);
+                    guard.telemetry.error = Some(msg);
+                    guard.recovery_file_path = Some(paths.part_path);
+                }
+                return;
+            }
+        }
+    }
+
+    // Unexpected FFmpeg exit or failed stop -> Recovering (`REC-04`, D-04).
+    transition_status_state(&status, RecordingState::Recovering);
+    let was_hw = is_hardware_encoder(&active_encoder);
+    let outcome = recover_partial_recording(
+        &ffmpeg_exe,
+        &paths.part_path,
+        &output_dir,
+        container.extension(),
+    )
+    .await;
+
+    if let Ok(mut guard) = status.lock() {
+        guard.telemetry.dropped_frames = report.dropped_frames;
+        guard.can_retry_software = was_hw;
+        match outcome {
+            RecoveryOutcome::Recovered(recovered_path) => {
+                let _ = guard.telemetry.state.transition_to(RecordingState::Completed);
+                guard.telemetry.output_path = Some(recovered_path.clone());
+                guard.recovery_file_path = Some(recovered_path);
+                guard.telemetry.notice = Some(if was_hw {
+                    "Recording interrupted after hardware encoder failure; partial recording was recovered. You can retry with Software encoding.".to_owned()
+                } else {
+                    "Recording interrupted unexpectedly; partial recording was recovered.".to_owned()
+                });
+            }
+            RecoveryOutcome::PreservedPartial(part_path, detail) => {
+                let _ = guard.telemetry.state.transition_to(RecordingState::Failed);
+                guard.recovery_file_path = Some(part_path);
+                let stderr_ctx = if report.stderr_tail.is_empty() {
+                    detail
+                } else {
+                    format!("{detail} | {}", report.stderr_tail.join(" | "))
+                };
+                guard.telemetry.error = Some(stderr_ctx);
+            }
+        }
+    }
+}
+
+fn transition_status_state(status: &Arc<Mutex<RecordingSessionStatus>>, next: RecordingState) {
+    if let Ok(mut guard) = status.lock() {
+        let _ = guard.telemetry.state.transition_to(next);
+    }
+}
