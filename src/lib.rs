@@ -15,9 +15,9 @@ use crate::storage::AppPaths;
 /// with a dedicated COM MTA Tokio background worker.
 pub fn run_app() -> anyhow::Result<()> {
     let paths = AppPaths::resolve()?;
-    let settings = storage::load_or_default(&paths);
     utils::install_panic_hook();
     let _log_guard = utils::init_logging(paths.logs_dir())?;
+    let settings = storage::load_or_default(&paths);
 
     tracing::info!(
         storage_mode = paths.storage_mode().label(),
