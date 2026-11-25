@@ -672,6 +672,31 @@ fn read_top_down_bgra(
     lines != 0
 }
 
+/// Combine top-half AND mask and bottom-half XOR mask BGRA buffers into RGBA pixels.
+/// - AND=1, XOR=0 -> transparent `(0, 0, 0, 0)`
+/// - AND=0, XOR=0 -> black `(0, 0, 0, 255)`
+/// - AND=0, XOR=1 -> white `(255, 255, 255, 255)`
+/// - AND=1, XOR=1 -> inverted/white `(255, 255, 255, 255)`
+pub fn decode_monochrome_icon_masks(and_half: &[u8], xor_half: &[u8], rgba_out: &mut [u8]) {
+    for ((px, and_px), xor_px) in rgba_out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(and_half.as_chunks::<4>().0.iter())
+        .zip(xor_half.as_chunks::<4>().0.iter())
+    {
+        let and_set = and_px[0] != 0 || and_px[1] != 0 || and_px[2] != 0;
+        let xor_set = xor_px[0] != 0 || xor_px[1] != 0 || xor_px[2] != 0;
+        if and_set && !xor_set {
+            *px = [0, 0, 0, 0];
+        } else if xor_set {
+            *px = [255, 255, 255, 255];
+        } else {
+            *px = [0, 0, 0, 255];
+        }
+    }
+}
+
 fn hicon_to_rgba(hicon: HICON) -> Option<IconBitmap> {
     if hicon.is_invalid() {
         return None;
@@ -737,30 +762,16 @@ fn hicon_to_rgba(hicon: HICON) -> Option<IconBitmap> {
             }
         }
     } else {
-        // Monochrome icon: `hbmMask` holds AND mask (top half) and XOR mask (bottom half).
-        let mut mask_buf = vec![0u8; buf_len];
-        if !read_top_down_bgra(dc_guard.0, mask_guard.0, width, height, &mut mask_buf) {
+        // Monochrome icon: `hbmMask` holds AND mask (top half) and XOR mask (bottom half),
+        // so we must read all `height * 2` scanlines (`biHeight = -(height * 2)`).
+        let mask_height = height.checked_mul(2)?;
+        let mask_buf_len = buf_len.checked_mul(2)?;
+        let mut mask_buf = vec![0u8; mask_buf_len];
+        if !read_top_down_bgra(dc_guard.0, mask_guard.0, width, mask_height, &mut mask_buf) {
             return None;
         }
-        for (px, mask_px) in rgba
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(mask_buf.as_chunks::<4>().0.iter())
-        {
-            let is_transparent = mask_px[0] != 0;
-            if is_transparent {
-                px[0] = 0;
-                px[1] = 0;
-                px[2] = 0;
-                px[3] = 0;
-            } else {
-                px[0] = 255;
-                px[1] = 255;
-                px[2] = 255;
-                px[3] = 255;
-            }
-        }
+        let (and_half, xor_half) = mask_buf.split_at(buf_len);
+        decode_monochrome_icon_masks(and_half, xor_half, &mut rgba);
     }
 
     Some(IconBitmap {
@@ -1104,5 +1115,37 @@ mod tests {
         assert_ne!(k1, k3);
         assert_ne!(k1, k4);
         assert_ne!(k4, k5);
+    }
+
+    #[test]
+    fn decode_monochrome_icon_masks_combines_and_xor_halves() {
+        // 4 pixels:
+        // 0: AND=1, XOR=0 -> transparent (0,0,0,0)
+        // 1: AND=0, XOR=0 -> black (0,0,0,255)
+        // 2: AND=0, XOR=1 -> white (255,255,255,255)
+        // 3: AND=1, XOR=1 -> white/inverted (255,255,255,255)
+        let and_half = [
+            255, 255, 255, 0, // AND=1
+            0, 0, 0, 0, // AND=0
+            0, 0, 0, 0, // AND=0
+            255, 255, 255, 0, // AND=1
+        ];
+        let xor_half = [
+            0, 0, 0, 0, // XOR=0
+            0, 0, 0, 0, // XOR=0
+            255, 255, 255, 0, // XOR=1
+            255, 255, 255, 0, // XOR=1
+        ];
+        let mut rgba = vec![0u8; 16];
+        decode_monochrome_icon_masks(&and_half, &xor_half, &mut rgba);
+        assert_eq!(
+            rgba,
+            vec![
+                0, 0, 0, 0, // transparent
+                0, 0, 0, 255, // black
+                255, 255, 255, 255, // white
+                255, 255, 255, 255, // inverted/white
+            ]
+        );
     }
 }
