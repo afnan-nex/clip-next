@@ -1,5 +1,8 @@
+pub mod audio;
 pub mod dashboard;
+pub mod recording;
 pub mod settings;
+pub mod sources;
 
 use std::path::PathBuf;
 
@@ -93,19 +96,13 @@ pub fn render_active_view(
             actions.extend(settings::render(ui, ctx, snapshot, settings));
         }
         NavView::CaptureSources => {
-            ui.heading("Capture Sources");
-            ui.separator();
-            ui.label("Window & display enumeration, WGC/DXGI/PrintWindow capture, and minimized-window freshness detection are scheduled for Phases 2–3.");
+            actions.extend(sources::render(ui, snapshot));
         }
         NavView::AudioSettings => {
-            ui.heading("Audio Settings");
-            ui.separator();
-            ui.label("Independent WASAPI system loopback and microphone configuration is scheduled for Phase 5.");
+            actions.extend(audio::render(ui, snapshot, settings));
         }
         NavView::RecordingSettings => {
-            ui.heading("Recording Settings");
-            ui.separator();
-            ui.label("Video container, codec, FPS, and resolution presets are scheduled for Phase 4.");
+            actions.extend(recording::render(ui, snapshot, settings));
         }
         NavView::Compression => {
             ui.heading("Compression");
