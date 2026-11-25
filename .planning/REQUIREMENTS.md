@@ -32,12 +32,12 @@ Requirements for initial production-ready Windows x64 release. Each maps to road
 
 ### Audio Capture & Synchronization
 
-- [ ] **AUD-01**: User can enumerate, select (including default), enable/disable, and mute Windows playback devices for WASAPI loopback system audio capture
-- [ ] **AUD-02**: User can enumerate, select (including default), enable/disable, mute, and adjust input gain for WASAPI microphone devices
-- [ ] **AUD-03**: Application displays real-time peak/RMS volume meters for system audio and microphone independently
-- [ ] **AUD-04**: Application detects audio device disconnection (`AUDCLNT_E_DEVICE_INVALIDATED`) and recovers or reports status cleanly without crashing an active recording
-- [ ] **AUD-05**: Application keeps system audio and microphone streams independent, synthesizes QPC-paced silence during loopback idle periods (`AUDCLNT_S_BUFFER_EMPTY` / `AUDCLNT_BUFFERFLAGS_SILENT`), resamples mismatched formats, and synchronizes audio with video via a shared monotonic QPC clock
-- [ ] **AUD-06**: User can select any of the 5 audio output modes: combined track, separate system + microphone tracks, system audio only, microphone only, or no audio
+- [x] **AUD-01**: User can enumerate, select (including default), enable/disable, and mute Windows playback devices for WASAPI loopback system audio capture
+- [x] **AUD-02**: User can enumerate, select (including default), enable/disable, mute, and adjust input gain for WASAPI microphone devices
+- [x] **AUD-03**: Application displays real-time peak/RMS volume meters for system audio and microphone independently
+- [x] **AUD-04**: Application detects audio device disconnection (`AUDCLNT_E_DEVICE_INVALIDATED`) and recovers or reports status cleanly without crashing an active recording
+- [x] **AUD-05**: Application keeps system audio and microphone streams independent, synthesizes QPC-paced silence during loopback idle periods (`AUDCLNT_S_BUFFER_EMPTY` / `AUDCLNT_BUFFERFLAGS_SILENT`), resamples mismatched formats, and synchronizes audio with video via a shared monotonic QPC clock
+- [x] **AUD-06**: User can select any of the 5 audio output modes: combined track, separate system + microphone tracks, system audio only, microphone only, or no audio
 
 ### Recording Engine & Encoding
 
@@ -113,12 +113,12 @@ Which phases cover which requirements. Updated during roadmap creation.
 | CAP-04 | Phase 3 | Complete |
 | CAP-05 | Phase 3 | Complete |
 | CAP-06 | Phase 4 | Complete |
-| AUD-01 | Phase 5 | Pending |
-| AUD-02 | Phase 5 | Pending |
-| AUD-03 | Phase 5 | Pending |
-| AUD-04 | Phase 5 | Pending |
-| AUD-05 | Phase 5 | Pending |
-| AUD-06 | Phase 5 | Pending |
+| AUD-01 | Phase 5 | Complete |
+| AUD-02 | Phase 5 | Complete |
+| AUD-03 | Phase 5 | Complete |
+| AUD-04 | Phase 5 | Complete |
+| AUD-05 | Phase 5 | Complete |
+| AUD-06 | Phase 5 | Complete |
 | REC-01 | Phase 4 | Complete |
 | REC-02 | Phase 4 | Complete |
 | REC-03 | Phase 4 | Complete |
