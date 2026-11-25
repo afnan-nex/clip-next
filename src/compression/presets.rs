@@ -174,7 +174,7 @@ fn push_container_tail(
 }
 
 fn push_even_scale_filter_if_odd(args: &mut Vec<OsString>, probe: &MediaProbeSummary) {
-    if probe.width % 2 != 0 || probe.height % 2 != 0 {
+    if !probe.width.is_multiple_of(2) || !probe.height.is_multiple_of(2) {
         args.push(OsString::from("-vf"));
         args.push(OsString::from("scale=trunc(iw/2)*2:trunc(ih/2)*2"));
     }
