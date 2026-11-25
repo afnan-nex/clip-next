@@ -22,7 +22,7 @@ pub fn normalize_to_stereo_f32(input: &[f32], channels: usize, out: &mut Vec<f32
             }
         }
         2 => {
-            for frame in input[..frames * 2].chunks_exact(2) {
+            for frame in input[..frames * 2].as_chunks::<2>().0 {
                 out.push(sanitize_sample(frame[0]));
                 out.push(sanitize_sample(frame[1]));
             }

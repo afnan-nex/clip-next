@@ -29,7 +29,7 @@ impl AtomicAudioMeters {
         let mut sum_sq_r = 0.0_f64;
         let mut frames = 0usize;
 
-        for frame in samples.chunks_exact(2) {
+        for frame in samples.as_chunks::<2>().0 {
             let l = sanitize_unit(frame[0]).abs();
             let r = sanitize_unit(frame[1]).abs();
             if l > max_l {
