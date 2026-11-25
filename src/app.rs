@@ -422,6 +422,9 @@ async fn run_coordinator_loop(
     let mut active_capture: Option<CaptureManagerHandle> = None;
     let mut active_recording: Option<RecordingSessionHandle> = None;
     let mut active_compression: Option<CompressionJobHandle> = None;
+    let (probe_tx, mut probe_rx) = mpsc::channel::<MediaProbeCompleted>(4);
+    let mut next_probe_id: u64 = 0;
+    let mut active_probe: Option<(u64, CancellationToken)> = None;
     let mut audio_manager = AudioCaptureManager::new(&current_settings.audio);
     let mut telemetry_tick = tokio::time::interval(Duration::from_millis(200));
     telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -521,6 +524,15 @@ async fn run_coordinator_loop(
             }
             _ = hotplug_notify.notified() => {
                 refresh_audio_devices(&snapshot, &ui_ctx_slot).await;
+                continue;
+            }
+            Some(completed) = probe_rx.recv() => {
+                handle_media_probe_completed(
+                    completed,
+                    &mut active_probe,
+                    &snapshot,
+                    &ui_ctx_slot,
+                );
                 continue;
             }
         };
@@ -650,16 +662,18 @@ async fn run_coordinator_loop(
                 notify_ui(&ui_ctx_slot);
             }
             CoordinatorCommand::Ui(UiCommand::InspectMedia(path)) => {
-                handle_inspect_media(
+                spawn_inspect_media(
                     &paths,
                     path,
                     &current_settings,
                     active_compression.is_some(),
+                    &mut next_probe_id,
+                    &mut active_probe,
+                    &probe_tx,
                     &snapshot,
                     &ui_ctx_slot,
                     &cancel_token,
-                )
-                .await;
+                );
             }
             CoordinatorCommand::Ui(UiCommand::StartCompression(req)) => {
                 handle_start_compression(
@@ -1156,11 +1170,22 @@ fn record_completed_recording_history(
     }
 }
 
-async fn handle_inspect_media(
+struct MediaProbeCompleted {
+    request_id: u64,
+    path: std::path::PathBuf,
+    output_dir: std::path::PathBuf,
+    result: Result<compression::MediaProbeSummary, CompressionError>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_inspect_media(
     paths: &AppPaths,
     path: std::path::PathBuf,
     current_settings: &AppSettings,
     compression_active: bool,
+    next_probe_id: &mut u64,
+    active_probe: &mut Option<(u64, CancellationToken)>,
+    probe_tx: &Sender<MediaProbeCompleted>,
     snapshot: &Arc<RwLock<AppSnapshot>>,
     ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
     cancel_token: &CancellationToken,
@@ -1175,6 +1200,15 @@ async fn handle_inspect_media(
         return;
     }
 
+    if let Some((_, prev_cancel)) = active_probe.take() {
+        prev_cancel.cancel();
+    }
+
+    *next_probe_id = next_probe_id.wrapping_add(1);
+    let request_id = *next_probe_id;
+    let probe_cancel = cancel_token.child_token();
+    *active_probe = Some((request_id, probe_cancel.clone()));
+
     if let Ok(mut guard) = snapshot.write() {
         guard.compression.selected_input = Some(path.clone());
         guard.compression.probe = None;
@@ -1187,31 +1221,74 @@ async fn handle_inspect_media(
     }
     notify_ui(ui_ctx_slot);
 
-    match compression::probe_media(paths.ffprobe_exe(), &path, cancel_token).await {
+    let output_dir = if !current_settings
+        .recording
+        .output_directory
+        .as_os_str()
+        .is_empty()
+    {
+        current_settings.recording.output_directory.clone()
+    } else {
+        path.parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| paths.recordings_dir().to_path_buf())
+    };
+    let ffprobe_exe = paths.ffprobe_exe().to_path_buf();
+    let tx = probe_tx.clone();
+
+    tokio::spawn(async move {
+        let result = compression::probe_media(&ffprobe_exe, &path, &probe_cancel).await;
+        let _ = tx
+            .send(MediaProbeCompleted {
+                request_id,
+                path,
+                output_dir,
+                result,
+            })
+            .await;
+    });
+}
+
+fn handle_media_probe_completed(
+    completed: MediaProbeCompleted,
+    active_probe: &mut Option<(u64, CancellationToken)>,
+    snapshot: &Arc<RwLock<AppSnapshot>>,
+    ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
+) {
+    let is_current = active_probe
+        .as_ref()
+        .is_some_and(|(id, _)| *id == completed.request_id);
+    if !is_current {
+        return;
+    }
+    *active_probe = None;
+
+    match completed.result {
         Ok(summary) => {
-            let output_dir = if !current_settings.recording.output_directory.as_os_str().is_empty() {
-                current_settings.recording.output_directory.clone()
-            } else {
-                path.parent()
-                    .map(std::path::Path::to_path_buf)
-                    .unwrap_or_else(|| paths.recordings_dir().to_path_buf())
-            };
-            let disk_status =
-                compression::preflight_output_disk(&output_dir, summary.size_bytes.max(1024 * 1024))
-                    .ok();
+            let disk_status = compression::preflight_output_disk(
+                &completed.output_dir,
+                summary.size_bytes.max(1024 * 1024),
+            )
+            .ok();
             if let Ok(mut guard) = snapshot.write() {
                 guard.compression.probe = Some(summary);
                 guard.compression.probe_error = None;
                 guard.compression.job_state = CompressionJobState::Idle;
                 guard.compression.pass_label.clear();
                 guard.compression.output_disk_status = disk_status;
+                guard.compression.error_message = None;
             }
         }
+        Err(CompressionError::Cancelled) => {
+            tracing::debug!(path = %completed.path.display(), "FFprobe media inspection cancelled");
+        }
         Err(err) => {
-            tracing::warn!(path = %path.display(), error = %err, "FFprobe media inspection failed");
+            let msg = err.to_string();
+            tracing::warn!(path = %completed.path.display(), error = %msg, "FFprobe media inspection failed");
             if let Ok(mut guard) = snapshot.write() {
                 guard.compression.probe = None;
-                guard.compression.probe_error = Some(err.to_string());
+                guard.compression.probe_error = Some(msg.clone());
+                guard.compression.error_message = Some(msg);
                 guard.compression.job_state = CompressionJobState::Failed;
                 guard.compression.pass_label.clear();
             }
