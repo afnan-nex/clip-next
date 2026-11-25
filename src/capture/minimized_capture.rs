@@ -199,11 +199,13 @@ fn capture_print_window_bgra(hwnd: HWND) -> MinimizedProbeOutcome {
     }
 
     let rect = placement.rcNormalPosition;
-    let width = (rect.right - rect.left).clamp(0, MAX_PROBE_DIMENSION);
-    let height = (rect.bottom - rect.top).clamp(0, MAX_PROBE_DIMENSION);
-    if width <= 0 || height <= 0 {
+    let raw_w = rect.right.saturating_sub(rect.left);
+    let raw_h = rect.bottom.saturating_sub(rect.top);
+    if raw_w <= 0 || raw_h <= 0 {
         return MinimizedProbeOutcome::Failed;
     }
+    let width = raw_w.clamp(1, MAX_PROBE_DIMENSION);
+    let height = raw_h.clamp(1, MAX_PROBE_DIMENSION);
 
     let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
     if screen_dc.0.is_invalid() {
