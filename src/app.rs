@@ -196,7 +196,7 @@ impl UniversalRecorderApp {
     pub fn snapshot_clone(&self) -> AppSnapshot {
         self.snapshot
             .read()
-            .expect("AppSnapshot RwLock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 }
