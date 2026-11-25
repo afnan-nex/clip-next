@@ -17,7 +17,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [x] **Phase 3: Capture Proof of Concept & Minimized-Window Freshness Validation** - Prove WGC window capture, DXGI display capture, timeout-sandboxed minimized probing, 6-state frozen/black-frame detection, and single-slot live preview. (completed 2026-11-25)
 - [x] **Phase 4: Video Recording Pipeline & Crash-Safe Muxing** - Wire capture into bounded queues, a QPC CFR pacer, overlapped video pipes, MP4/MKV presets with hardware fallback, and 9-state crash recovery. (completed 2026-11-25)
 - [x] **Phase 5: Independent WASAPI Audio & A/V Synchronization** - Add independent WASAPI loopback and microphone capture with meters, device-loss recovery, QPC silence synthesis, resampling, and all 5 audio modes. (completed 2026-11-25)
-- [ ] **Phase 6: Target-Size Compression Engine & Recording History Metadata** - Implement FFprobe inspection, overhead-budgeted bitrate calculation, two-pass/multipass 4-mode compression into MP4/MKV/WebM, and persistent recording history metadata.
+- [x] **Phase 6: Target-Size Compression Engine & Recording History Metadata** - Implement FFprobe inspection, overhead-budgeted bitrate calculation, two-pass/multipass 4-mode compression into MP4/MKV/WebM, and persistent recording history metadata. (completed 2026-11-26)
 - [ ] **Phase 7: Complete Native UI, Shortcuts & User Workflows** - Deliver all 7 desktop views, Dark/Light themes, keyboard shortcuts, live recording telemetry, and full Recording History file actions.
 - [ ] **Phase 8: GPU Pipeline Optimization, Soak Verification & Standalone Packaging** - Add GPU-assisted BGRA-to-NV12 conversion, validate 30+ minute endurance soak reliability, and ship portable ZIP and installer builds with FFmpeg license notices.
 
@@ -144,18 +144,18 @@ Plans:
   3. Asynchronous compression supports progress reporting and cancellation across all 4 modes (`Target size` MB/GB, `Target quality`, `Reduce by percentage`, `Custom bitrate`) targeting MP4, MKV, or WebM (`VP9`/`AV1` + `Opus`), applying true 2-pass (`-pass 1`/`-pass 2` with per-job temp passlogs) for software encoders and native multipass/lookahead flags for hardware encoders.
   4. Compression verifies final output byte size against the target, reports size reduction results, and never silently deletes or overwrites the original recording.
   5. Completed recordings and compression runs persist structured metadata independently in `history.json` (behind a SQLite-ready store interface) including filename, timestamp, duration, resolution, FPS, size, audio config, format, and compression state.
-**Plans:** 4 plans
+**Plans:** 4/4 plans complete
 
 Plans:
 **Wave 1**
-- [ ] 06-01-PLAN.md — FFprobe media inspection (`CMP-01`) and overhead-budgeted `V = 8(S - O)/T - A` bitrate engine (`CMP-02`)
-- [ ] 06-03-PLAN.md — SQLite-ready `HistoryStore` trait and atomic `history.json` persistence (`HIS-01`)
+- [x] 06-01-PLAN.md — FFprobe media inspection (`CMP-01`) and overhead-budgeted `V = 8(S - O)/T - A` bitrate engine (`CMP-02`)
+- [x] 06-03-PLAN.md — SQLite-ready `HistoryStore` trait and atomic `history.json` persistence (`HIS-01`)
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 06-02-PLAN.md — 4-mode MP4/MKV/WebM 2-pass/multipass presets, async job runner, `.part.<ext>` atomic output, and size verification (`CMP-03`, `CMP-04`)
+- [x] 06-02-PLAN.md — 4-mode MP4/MKV/WebM 2-pass/multipass presets, async job runner, `.part.<ext>` atomic output, and size verification (`CMP-03`, `CMP-04`)
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 06-04-PLAN.md — Coordinator `JsonHistoryStore` hooks and interactive Compression UI view (`CMP-01`..`CMP-04`, `HIS-01`)
+- [x] 06-04-PLAN.md — Coordinator `JsonHistoryStore` hooks and interactive Compression UI view (`CMP-01`..`CMP-04`, `HIS-01`)
 
 ### Phase 7: Complete Native UI, Shortcuts & User Workflows
 **Goal**: Deliver all 7 responsive desktop views with Dark/Light themes, keyboard shortcuts, live recording telemetry, full Recording History actions, and actionable error/fallback feedback over non-blocking `UiCommand`/`AppSnapshot` boundaries.
@@ -193,6 +193,6 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8
 | 3. Capture Proof of Concept & Minimized-Window Freshness Validation | 3/3 | Complete    | 2026-11-25 |
 | 4. Video Recording Pipeline & Crash-Safe Muxing | 3/3 | Complete    | 2026-11-25 |
 | 5. Independent WASAPI Audio & A/V Synchronization | 4/4 | Complete    | 2026-11-25 |
-| 6. Target-Size Compression Engine & Recording History Metadata | 0/4 | Not started | - |
+| 6. Target-Size Compression Engine & Recording History Metadata | 4/4 | Complete    | 2026-11-26 |
 | 7. Complete Native UI, Shortcuts & User Workflows | 0/TBD | Not started | - |
 | 8. GPU Pipeline Optimization, Soak Verification & Standalone Packaging | 0/TBD | Not started | - |

@@ -49,11 +49,11 @@ Requirements for initial production-ready Windows x64 release. Each maps to road
 
 ### Target-Size Compression & History
 
-- [ ] **CMP-01**: Application inspects source videos via bundled `ffprobe.exe` (duration, resolution, FPS, codecs, audio streams, handling edge cases such as `duration: N/A`, VFR, missing audio, or audio-only inputs)
-- [ ] **CMP-02**: Compression engine calculates target video bitrate `V = 8(S - O)/T - A` with configurable container overhead/safety margin, warns on infeasible bitrates or low disk space, and shows live estimated output size and quality impact
-- [ ] **CMP-03**: User can compress recordings asynchronously with progress and cancellation across 4 modes (`Target size` MB/GB, `Target quality`, `Reduce by percentage`, `Custom bitrate`) targeting MP4, MKV, or WebM (`VP9`/`AV1` + `Opus`), using true 2-pass (`-pass 1`/`-pass 2` with per-job temp passlogs) for software encoders and native multipass/lookahead flags for hardware encoders
-- [ ] **CMP-04**: Compression verifies final output size, reports compression percentage/results, and never silently deletes or overwrites the original recording
-- [ ] **HIS-01**: Application persists recording metadata independently (`history.json`, SQLite-ready store) including filename, date, duration, resolution, FPS, file size, audio config, format, and compression status
+- [x] **CMP-01**: Application inspects source videos via bundled `ffprobe.exe` (duration, resolution, FPS, codecs, audio streams, handling edge cases such as `duration: N/A`, VFR, missing audio, or audio-only inputs)
+- [x] **CMP-02**: Compression engine calculates target video bitrate `V = 8(S - O)/T - A` with configurable container overhead/safety margin, warns on infeasible bitrates or low disk space, and shows live estimated output size and quality impact
+- [x] **CMP-03**: User can compress recordings asynchronously with progress and cancellation across 4 modes (`Target size` MB/GB, `Target quality`, `Reduce by percentage`, `Custom bitrate`) targeting MP4, MKV, or WebM (`VP9`/`AV1` + `Opus`), using true 2-pass (`-pass 1`/`-pass 2` with per-job temp passlogs) for software encoders and native multipass/lookahead flags for hardware encoders
+- [x] **CMP-04**: Compression verifies final output size, reports compression percentage/results, and never silently deletes or overwrites the original recording
+- [x] **HIS-01**: Application persists recording metadata independently (`history.json`, SQLite-ready store) including filename, date, duration, resolution, FPS, file size, audio config, format, and compression status
 - [ ] **HIS-02**: User can browse Recording History and perform Open file, Open containing folder, Play recording, Compress, Rename, and Delete (with confirmation) actions
 
 ### Native Desktop Interface
@@ -124,11 +124,11 @@ Which phases cover which requirements. Updated during roadmap creation.
 | REC-03 | Phase 4 | Complete |
 | REC-04 | Phase 4 | Complete |
 | REC-05 | Phase 8 | Pending |
-| CMP-01 | Phase 6 | Pending |
-| CMP-02 | Phase 6 | Pending |
-| CMP-03 | Phase 6 | Pending |
-| CMP-04 | Phase 6 | Pending |
-| HIS-01 | Phase 6 | Pending |
+| CMP-01 | Phase 6 | Complete |
+| CMP-02 | Phase 6 | Complete |
+| CMP-03 | Phase 6 | Complete |
+| CMP-04 | Phase 6 | Complete |
+| HIS-01 | Phase 6 | Complete |
 | HIS-02 | Phase 7 | Pending |
 | UI-01 | Phase 7 | Pending |
 | UI-02 | Phase 7 | Pending |

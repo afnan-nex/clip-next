@@ -31,7 +31,7 @@
     {
       "number": "6",
       "name": "Target-Size Compression Engine & Recording History Metadata",
-      "status": "pending"
+      "status": "complete"
     },
     {
       "number": "7",
@@ -46,8 +46,8 @@
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step",
-    "reason": "Phase 6 of 8 · 63% · executing"
+    "label": "Advance to the next step (plan phase 7)",
+    "reason": "Phase 7 of 8 — needs a plan"
   },
-  "updated_at": "2026-11-25T20:53:15.494Z"
+  "updated_at": "2026-11-25T21:28:04.665Z"
 }
