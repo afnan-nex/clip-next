@@ -33,7 +33,14 @@ Decimal phases appear between their surrounding integers in numeric order.
   2. On startup, the application discovers bundled `bin/ffmpeg.exe` and `bin/ffprobe.exe` relative to the executable, runs 1-frame runtime capability probes for `libx264`, `libx265`, NVENC, Quick Sync, and AMF, and reports real verified encoders rather than relying on PATH or `ffmpeg -encoders` names alone.
   3. User preferences persist atomically to `config/settings.json` via Serde across restarts (general, recording, audio, compression, advanced) with dynamic device resolution fields intact.
   4. Application writes structured diagnostic logs into `logs/` and validates output folder writability and available disk space before recording or compression starts.
-**Plans**: TBD
+**Plans:** 5 plans
+
+Plans:
+- [ ] 01-01-PLAN.md — Bootstrap Rust 1.95+ MSVC toolchain, stage GPL FFmpeg 9.0.2, and create Cargo.toml + .gitignore
+- [ ] 01-02-PLAN.md — Build Walking Skeleton tracer slice and utils runtime core (COM STA/MTA, QPC clock, daily logs, errors, DTOs)
+- [ ] 01-03-PLAN.md — Implement portable-first storage paths, atomic 5-section settings.json persistence, and GetDiskFreeSpaceExW disk guards
+- [ ] 01-04-PLAN.md — Implement concurrent bundled FFmpeg/FFprobe version & 1-frame runtime capability probing + integration tests
+- [ ] 01-05-PLAN.md — Wire non-blocking 7-view eframe/wgpu desktop shell, Settings/Recording UI, and full Phase 1 no-PATH release gate
 **UI hint**: yes
 
 ### Phase 2: Window & Display Enumeration
@@ -45,7 +52,14 @@ Decimal phases appear between their surrounding integers in numeric order.
   1. Capture Sources view displays running application windows with title, process name, PID, extracted window icon, pixel dimensions, minimized/visible indicator, and initial capture compatibility status.
   2. Window enumeration excludes Windows shell/virtual-desktop ghosts (`DWMWA_CLOAKED`), resolves UWP `ApplicationFrameWindow` child PIDs/icons, reports accurate `DWMWA_EXTENDED_FRAME_BOUNDS` dimensions, and flags UIPI-elevated or protected windows.
   3. User can manually refresh or rely on periodic auto-refresh of the source list and select any supported window, entire desktop display, or individual monitor as the active capture source without UI stalls.
-**Plans**: TBD
+**Plans:** 5 plans
+
+Plans:
+- [ ] 01-01-PLAN.md — Bootstrap Rust 1.95+ MSVC toolchain, stage GPL FFmpeg 9.0.2, and create Cargo.toml + .gitignore
+- [ ] 01-02-PLAN.md — Build Walking Skeleton tracer slice and utils runtime core (COM STA/MTA, QPC clock, daily logs, errors, DTOs)
+- [ ] 01-03-PLAN.md — Implement portable-first storage paths, atomic 5-section settings.json persistence, and GetDiskFreeSpaceExW disk guards
+- [ ] 01-04-PLAN.md — Implement concurrent bundled FFmpeg/FFprobe version & 1-frame runtime capability probing + integration tests
+- [ ] 01-05-PLAN.md — Wire non-blocking 7-view eframe/wgpu desktop shell, Settings/Recording UI, and full Phase 1 no-PATH release gate
 **UI hint**: yes
 
 ### Phase 3: Capture Proof of Concept & Minimized-Window Freshness Validation
@@ -59,7 +73,14 @@ Decimal phases appear between their surrounding integers in numeric order.
   3. Minimizing a selected window triggers WGC and timeout-sandboxed `PrintWindow(PW_RENDERFULLCONTENT)` compatibility probes without blocking the UI/capture loop or falling back to `BitBlt`.
   4. Frame freshness monitoring evaluates QPC timestamps and sampled pixel hashes/luma to detect frozen or black frames and accurately displays all 6 capture statuses (`Available`, `Active`, `Limited`, `Frozen`, `Unsupported`, `Interrupted`), prompting recovery when frames stall.
   5. Live source preview renders inside `egui` through a single non-blocking reused GPU texture slot and can be toggled off to reduce CPU/GPU usage on modest hardware.
-**Plans**: TBD
+**Plans:** 5 plans
+
+Plans:
+- [ ] 01-01-PLAN.md — Bootstrap Rust 1.95+ MSVC toolchain, stage GPL FFmpeg 9.0.2, and create Cargo.toml + .gitignore
+- [ ] 01-02-PLAN.md — Build Walking Skeleton tracer slice and utils runtime core (COM STA/MTA, QPC clock, daily logs, errors, DTOs)
+- [ ] 01-03-PLAN.md — Implement portable-first storage paths, atomic 5-section settings.json persistence, and GetDiskFreeSpaceExW disk guards
+- [ ] 01-04-PLAN.md — Implement concurrent bundled FFmpeg/FFprobe version & 1-frame runtime capability probing + integration tests
+- [ ] 01-05-PLAN.md — Wire non-blocking 7-view eframe/wgpu desktop shell, Settings/Recording UI, and full Phase 1 no-PATH release gate
 **UI hint**: yes
 
 ### Phase 4: Video Recording Pipeline & Crash-Safe Muxing
@@ -73,7 +94,14 @@ Decimal phases appear between their surrounding integers in numeric order.
   3. Bundled `ffmpeg.exe` receives raw video frames over a dedicated overlapped Windows named-pipe writer with continuous `stdout`/`stderr` draining, explicit BT.709 color tags, and clean pipe-EOF finalization without hanging or speedups.
   4. User can record MP4 (`H.264`/`H.265` + `AAC`) and MKV (`H.264`/`H.265`/`AV1` + `AAC`/`Opus`) across all 6 quality presets (`Very low` through `Custom`) using probed hardware encoders (`NVENC`, `Quick Sync`, `AMF`) with automatic offer/fallback to software (`libx264`/`libx265`) on hardware failure.
   5. Unexpected FFmpeg termination or failure preserves temporary/MKV outputs, attempts safe MKV recovery, logs diagnostics, and never silently overwrites existing files.
-**Plans**: TBD
+**Plans:** 5 plans
+
+Plans:
+- [ ] 01-01-PLAN.md — Bootstrap Rust 1.95+ MSVC toolchain, stage GPL FFmpeg 9.0.2, and create Cargo.toml + .gitignore
+- [ ] 01-02-PLAN.md — Build Walking Skeleton tracer slice and utils runtime core (COM STA/MTA, QPC clock, daily logs, errors, DTOs)
+- [ ] 01-03-PLAN.md — Implement portable-first storage paths, atomic 5-section settings.json persistence, and GetDiskFreeSpaceExW disk guards
+- [ ] 01-04-PLAN.md — Implement concurrent bundled FFmpeg/FFprobe version & 1-frame runtime capability probing + integration tests
+- [ ] 01-05-PLAN.md — Wire non-blocking 7-view eframe/wgpu desktop shell, Settings/Recording UI, and full Phase 1 no-PATH release gate
 
 ### Phase 5: Independent WASAPI Audio & A/V Synchronization
 **Goal**: Capture system playback audio and microphone input independently via WASAPI with live peak/RMS metering, hot-unplug resilience, QPC silence synthesis, and drift-free A/V synchronization across all 5 audio output modes.
@@ -86,7 +114,14 @@ Decimal phases appear between their surrounding integers in numeric order.
   3. Unplugging or invalidating an active audio device (`AUDCLNT_E_DEVICE_INVALIDATED`) triggers clean recovery or status reporting without crashing an active recording.
   4. Loopback silence gaps (`AUDCLNT_S_BUFFER_EMPTY` / `AUDCLNT_BUFFERFLAGS_SILENT`) synthesize QPC-paced zeroed frames, mismatched sample rates resample cleanly, and audio/video remain synchronized to the shared monotonic QPC clock.
   5. Recordings cleanly mux all 5 audio output modes (`Combined`, `Separate tracks`, `System only`, `Mic only`, `None`) using independent per-stream named-pipe writers.
-**Plans**: TBD
+**Plans:** 5 plans
+
+Plans:
+- [ ] 01-01-PLAN.md — Bootstrap Rust 1.95+ MSVC toolchain, stage GPL FFmpeg 9.0.2, and create Cargo.toml + .gitignore
+- [ ] 01-02-PLAN.md — Build Walking Skeleton tracer slice and utils runtime core (COM STA/MTA, QPC clock, daily logs, errors, DTOs)
+- [ ] 01-03-PLAN.md — Implement portable-first storage paths, atomic 5-section settings.json persistence, and GetDiskFreeSpaceExW disk guards
+- [ ] 01-04-PLAN.md — Implement concurrent bundled FFmpeg/FFprobe version & 1-frame runtime capability probing + integration tests
+- [ ] 01-05-PLAN.md — Wire non-blocking 7-view eframe/wgpu desktop shell, Settings/Recording UI, and full Phase 1 no-PATH release gate
 
 ### Phase 6: Target-Size Compression Engine & Recording History Metadata
 **Goal**: Inspect source videos with FFprobe, compute overhead-adjusted target bitrates, execute asynchronous two-pass or multipass compression across 4 modes into MP4, MKV, or WebM with size verification, and persist independent recording history metadata.
@@ -99,7 +134,14 @@ Decimal phases appear between their surrounding integers in numeric order.
   3. Asynchronous compression supports progress reporting and cancellation across all 4 modes (`Target size` MB/GB, `Target quality`, `Reduce by percentage`, `Custom bitrate`) targeting MP4, MKV, or WebM (`VP9`/`AV1` + `Opus`), applying true 2-pass (`-pass 1`/`-pass 2` with per-job temp passlogs) for software encoders and native multipass/lookahead flags for hardware encoders.
   4. Compression verifies final output byte size against the target, reports size reduction results, and never silently deletes or overwrites the original recording.
   5. Completed recordings and compression runs persist structured metadata independently in `history.json` (behind a SQLite-ready store interface) including filename, timestamp, duration, resolution, FPS, size, audio config, format, and compression state.
-**Plans**: TBD
+**Plans:** 5 plans
+
+Plans:
+- [ ] 01-01-PLAN.md — Bootstrap Rust 1.95+ MSVC toolchain, stage GPL FFmpeg 9.0.2, and create Cargo.toml + .gitignore
+- [ ] 01-02-PLAN.md — Build Walking Skeleton tracer slice and utils runtime core (COM STA/MTA, QPC clock, daily logs, errors, DTOs)
+- [ ] 01-03-PLAN.md — Implement portable-first storage paths, atomic 5-section settings.json persistence, and GetDiskFreeSpaceExW disk guards
+- [ ] 01-04-PLAN.md — Implement concurrent bundled FFmpeg/FFprobe version & 1-frame runtime capability probing + integration tests
+- [ ] 01-05-PLAN.md — Wire non-blocking 7-view eframe/wgpu desktop shell, Settings/Recording UI, and full Phase 1 no-PATH release gate
 
 ### Phase 7: Complete Native UI, Shortcuts & User Workflows
 **Goal**: Deliver all 7 responsive desktop views with Dark/Light themes, keyboard shortcuts, live recording telemetry, full Recording History actions, and actionable error/fallback feedback over non-blocking `UiCommand`/`AppSnapshot` boundaries.
@@ -111,7 +153,14 @@ Decimal phases appear between their surrounding integers in numeric order.
   2. Dashboard and Recording views show selected source, live preview, compatibility status, audio devices/meters, output format/destination, Start/Pause/Stop controls, timer, live/dropped FPS, captured resolution, growing file size, and available disk space.
   3. User can browse Recording History and run Open file, Open containing folder, Play recording, Compress (pre-populating the Compression view), Rename, and Delete (with confirmation), handling moved or missing files cleanly.
   4. User can toggle Dark and Light themes, invoke keyboard shortcuts, and open native file/folder pickers with zero remote assets or CDNs.
-**Plans**: TBD
+**Plans:** 5 plans
+
+Plans:
+- [ ] 01-01-PLAN.md — Bootstrap Rust 1.95+ MSVC toolchain, stage GPL FFmpeg 9.0.2, and create Cargo.toml + .gitignore
+- [ ] 01-02-PLAN.md — Build Walking Skeleton tracer slice and utils runtime core (COM STA/MTA, QPC clock, daily logs, errors, DTOs)
+- [ ] 01-03-PLAN.md — Implement portable-first storage paths, atomic 5-section settings.json persistence, and GetDiskFreeSpaceExW disk guards
+- [ ] 01-04-PLAN.md — Implement concurrent bundled FFmpeg/FFprobe version & 1-frame runtime capability probing + integration tests
+- [ ] 01-05-PLAN.md — Wire non-blocking 7-view eframe/wgpu desktop shell, Settings/Recording UI, and full Phase 1 no-PATH release gate
 **UI hint**: yes
 
 ### Phase 8: GPU Pipeline Optimization, Soak Verification & Standalone Packaging
@@ -123,7 +172,14 @@ Decimal phases appear between their surrounding integers in numeric order.
   1. GPU-assisted BGRA-to-NV12 conversion and preview downscaling (with automatic fallback when unsupported or hardware encoder sessions exhaust) sustains 1080p60/high-resolution capture without saturating CPU or pipe bandwidth.
   2. Extended 30+ minute continuous recording soak tests complete with flat bounded memory, `<50 ms` A/V drift, verified audio hot-unplug resilience, and crash-recovery checks on clean Windows x64 environments without system FFmpeg or internet access.
   3. Portable `.zip` archive and standalone Windows x64 installer embed icon/version/PerMonitorV2 metadata and ship `bin/ffmpeg.exe`, `bin/ffprobe.exe`, `bin/licenses/`, and `docs/ffmpeg-licensing.md` cleanly.
-**Plans**: TBD
+**Plans:** 5 plans
+
+Plans:
+- [ ] 01-01-PLAN.md — Bootstrap Rust 1.95+ MSVC toolchain, stage GPL FFmpeg 9.0.2, and create Cargo.toml + .gitignore
+- [ ] 01-02-PLAN.md — Build Walking Skeleton tracer slice and utils runtime core (COM STA/MTA, QPC clock, daily logs, errors, DTOs)
+- [ ] 01-03-PLAN.md — Implement portable-first storage paths, atomic 5-section settings.json persistence, and GetDiskFreeSpaceExW disk guards
+- [ ] 01-04-PLAN.md — Implement concurrent bundled FFmpeg/FFprobe version & 1-frame runtime capability probing + integration tests
+- [ ] 01-05-PLAN.md — Wire non-blocking 7-view eframe/wgpu desktop shell, Settings/Recording UI, and full Phase 1 no-PATH release gate
 
 ## Progress
 
