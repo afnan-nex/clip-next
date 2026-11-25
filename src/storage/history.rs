@@ -79,6 +79,13 @@ pub trait HistoryStore: Send + Sync {
         compressed_size_bytes: u64,
         reduction_percent: f64,
     ) -> Result<(), StorageError>;
+    fn rename_entry(&self, id: &str, new_name: &str) -> Result<HistoryEntry, StorageError>;
+    fn remove_entry(
+        &self,
+        id: &str,
+        delete_file: bool,
+    ) -> Result<Option<HistoryEntry>, StorageError>;
+    fn relink_path(&self, id: &str, new_path: PathBuf) -> Result<HistoryEntry, StorageError>;
 }
 
 /// Atomic JSON-backed `HistoryStore` persisted at `AppPaths::history_json()`.
@@ -223,6 +230,125 @@ impl HistoryStore for JsonHistoryStore {
         }
 
         save_history_atomic(&self.path, &entries)
+    }
+
+    fn rename_entry(&self, id: &str, new_name: &str) -> Result<HistoryEntry, StorageError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut entries = self.load_locked()?;
+        let entry = entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or_else(|| StorageError::InvalidPath {
+                path: self.path.clone(),
+                reason: format!("history entry '{id}' not found"),
+            })?;
+
+        let expected_ext = entry
+            .file_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .filter(|ext| !ext.is_empty())
+            .unwrap_or(entry.format.as_str());
+
+        let validated_name = crate::storage::shell::validate_safe_filename(new_name, expected_ext)
+            .map_err(|reason| StorageError::InvalidPath {
+                path: entry.file_path.clone(),
+                reason,
+            })?;
+
+        let new_path = entry.file_path.with_file_name(&validated_name);
+        if new_path.exists() {
+            return Err(StorageError::InvalidPath {
+                path: new_path,
+                reason: "destination file already exists".to_owned(),
+            });
+        }
+
+        if !entry.file_path.exists() {
+            return Err(StorageError::InvalidPath {
+                path: entry.file_path.clone(),
+                reason: "source file does not exist on disk".to_owned(),
+            });
+        }
+
+        fs::rename(&entry.file_path, &new_path)?;
+        entry.filename = validated_name;
+        if let Some(ext) = new_path.extension().and_then(|e| e.to_str()) {
+            entry.format = ext.to_ascii_lowercase();
+        }
+        entry.file_path = new_path;
+        let updated = entry.clone();
+
+        save_history_atomic(&self.path, &entries)?;
+        Ok(updated)
+    }
+
+    fn remove_entry(
+        &self,
+        id: &str,
+        delete_file: bool,
+    ) -> Result<Option<HistoryEntry>, StorageError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut entries = self.load_locked()?;
+        let Some(idx) = entries.iter().position(|e| e.id == id) else {
+            return Ok(None);
+        };
+
+        let removed = entries.remove(idx);
+        save_history_atomic(&self.path, &entries)?;
+
+        if delete_file && removed.file_path.exists() {
+            fs::remove_file(&removed.file_path)?;
+        }
+
+        Ok(Some(removed))
+    }
+
+    fn relink_path(&self, id: &str, new_path: PathBuf) -> Result<HistoryEntry, StorageError> {
+        if !new_path.is_file() {
+            return Err(StorageError::InvalidPath {
+                path: new_path,
+                reason: "selected path is not an existing file".to_owned(),
+            });
+        }
+
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut entries = self.load_locked()?;
+        let entry = entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or_else(|| StorageError::InvalidPath {
+                path: self.path.clone(),
+                reason: format!("history entry '{id}' not found"),
+            })?;
+
+        let file_size_bytes = fs::metadata(&new_path)?.len();
+        let filename = new_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let format = new_path
+            .extension()
+            .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+
+        entry.file_path = new_path;
+        entry.filename = filename;
+        entry.format = format;
+        entry.file_size_bytes = file_size_bytes;
+        let updated = entry.clone();
+
+        save_history_atomic(&self.path, &entries)?;
+        Ok(updated)
     }
 }
 
@@ -507,5 +633,109 @@ mod tests {
 
         let recovered_raw = fs::read_to_string(&history_path).expect("read recovered history.json");
         assert_eq!(recovered_raw.trim(), "[]");
+    }
+
+    #[test]
+    fn rename_entry_renames_file_and_rejects_collisions_or_traversal() {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let rec_dir = temp_dir.path().join("recordings");
+        fs::create_dir_all(&rec_dir).expect("create recordings dir");
+
+        let source_path = rec_dir.join("clip_01.mp4");
+        fs::write(&source_path, b"video-data").expect("write source");
+        let existing_path = rec_dir.join("taken.mp4");
+        fs::write(&existing_path, b"other-video").expect("write existing");
+
+        let store = JsonHistoryStore::new(temp_dir.path().join("config").join("history.json"));
+        let entry = sample_entry(source_path.clone());
+        store.append(entry.clone()).expect("append");
+
+        // Reject traversal
+        assert!(store.rename_entry(&entry.id, "../evil").is_err());
+        assert!(source_path.exists(), "source should remain untouched");
+
+        // Reject collision
+        assert!(store.rename_entry(&entry.id, "taken").is_err());
+        assert!(source_path.exists(), "source should remain untouched");
+
+        // Valid rename
+        let renamed = store
+            .rename_entry(&entry.id, "renamed_clip")
+            .expect("rename succeeds");
+        assert_eq!(renamed.filename, "renamed_clip.mp4");
+        assert_eq!(renamed.file_path, rec_dir.join("renamed_clip.mp4"));
+        assert!(!source_path.exists());
+        assert!(renamed.file_path.is_file());
+
+        let reloaded = store.load_all().expect("reload");
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].filename, "renamed_clip.mp4");
+        assert_eq!(reloaded[0].file_path, rec_dir.join("renamed_clip.mp4"));
+    }
+
+    #[test]
+    fn remove_entry_respects_delete_file_flag() {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let rec_dir = temp_dir.path().join("recordings");
+        fs::create_dir_all(&rec_dir).expect("create recordings dir");
+
+        let keep_path = rec_dir.join("keep.mp4");
+        fs::write(&keep_path, b"keep").expect("write keep");
+        let delete_path = rec_dir.join("delete.mp4");
+        fs::write(&delete_path, b"delete").expect("write delete");
+
+        let store = JsonHistoryStore::new(temp_dir.path().join("config").join("history.json"));
+        let mut keep_entry = sample_entry(keep_path.clone());
+        keep_entry.id = "rec_keep".to_owned();
+        keep_entry.filename = "keep.mp4".to_owned();
+
+        let mut delete_entry = sample_entry(delete_path.clone());
+        delete_entry.id = "rec_delete".to_owned();
+        delete_entry.filename = "delete.mp4".to_owned();
+
+        store.append(keep_entry).expect("append keep");
+        store.append(delete_entry).expect("append delete");
+
+        let removed_keep = store
+            .remove_entry("rec_keep", false)
+            .expect("remove keep entry")
+            .expect("should return removed entry");
+        assert_eq!(removed_keep.id, "rec_keep");
+        assert!(keep_path.exists(), "delete_file=false must preserve disk file");
+
+        let removed_del = store
+            .remove_entry("rec_delete", true)
+            .expect("remove delete entry")
+            .expect("should return removed entry");
+        assert_eq!(removed_del.id, "rec_delete");
+        assert!(!delete_path.exists(), "delete_file=true must remove disk file");
+
+        assert!(store.load_all().expect("load_all").is_empty());
+        assert!(store.remove_entry("missing_id", true).expect("missing").is_none());
+    }
+
+    #[test]
+    fn relink_path_updates_metadata_and_rejects_missing_file() {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let rec_dir = temp_dir.path().join("recordings");
+        fs::create_dir_all(&rec_dir).expect("create recordings dir");
+
+        let store = JsonHistoryStore::new(temp_dir.path().join("config").join("history.json"));
+        let entry = sample_entry(rec_dir.join("missing.mp4"));
+        store.append(entry.clone()).expect("append");
+
+        let nonexistent = rec_dir.join("still_missing.mkv");
+        assert!(store.relink_path(&entry.id, nonexistent).is_err());
+
+        let moved_path = rec_dir.join("relocated_clip.mkv");
+        fs::write(&moved_path, b"0123456789abcdef").expect("write moved file");
+
+        let relinked = store
+            .relink_path(&entry.id, moved_path.clone())
+            .expect("relink succeeds");
+        assert_eq!(relinked.file_path, moved_path);
+        assert_eq!(relinked.filename, "relocated_clip.mkv");
+        assert_eq!(relinked.format, "mkv");
+        assert_eq!(relinked.file_size_bytes, 16);
     }
 }

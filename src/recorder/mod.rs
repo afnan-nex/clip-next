@@ -288,6 +288,9 @@ impl RecordingSessionHandle {
                 encoded_fps: 0.0,
                 dropped_frames: 0,
                 bytes_written: 0,
+                file_size_bytes: 0,
+                width: out_w,
+                height: out_h,
                 active_encoder: Some(active_encoder.clone()),
                 output_path: None,
                 notice: startup_notice,
@@ -641,9 +644,13 @@ async fn run_session_loop(
                 let progress = writer.progress_snapshot();
                 let bytes = writer.bytes_written();
                 let dropped = writer.dropped_frames();
+                let part_size = std::fs::metadata(&paths.part_path)
+                    .map(|m| m.len())
+                    .unwrap_or(0);
                 if let Ok(mut guard) = status.lock() {
                     guard.telemetry.encoded_fps = progress.encoded_fps;
                     guard.telemetry.bytes_written = bytes.max(progress.total_size_bytes);
+                    guard.telemetry.file_size_bytes = part_size.max(progress.total_size_bytes);
                     guard.telemetry.dropped_frames = dropped;
                 }
 
@@ -757,6 +764,7 @@ async fn run_session_loop(
             let _ = guard.telemetry.state.transition_to(RecordingState::Completed);
             guard.telemetry.output_path = None;
             guard.telemetry.bytes_written = 0;
+            guard.telemetry.file_size_bytes = 0;
             guard.telemetry.dropped_frames = report.dropped_frames;
             guard.telemetry.error = None;
             guard.telemetry.notice =
@@ -777,6 +785,7 @@ async fn run_session_loop(
                     let _ = guard.telemetry.state.transition_to(RecordingState::Completed);
                     guard.telemetry.output_path = Some(actual_path);
                     guard.telemetry.bytes_written = final_size;
+                    guard.telemetry.file_size_bytes = final_size;
                     guard.telemetry.dropped_frames = report.dropped_frames;
                 }
                 return;
@@ -810,8 +819,12 @@ async fn run_session_loop(
         guard.can_retry_software = was_hw;
         match outcome {
             RecoveryOutcome::Recovered(recovered_path) => {
+                let recovered_size = std::fs::metadata(&recovered_path)
+                    .map(|m| m.len())
+                    .unwrap_or(guard.telemetry.file_size_bytes);
                 let _ = guard.telemetry.state.transition_to(RecordingState::Completed);
                 guard.telemetry.output_path = Some(recovered_path.clone());
+                guard.telemetry.file_size_bytes = recovered_size;
                 guard.recovery_file_path = Some(recovered_path);
                 guard.telemetry.notice = Some(if was_hw {
                     "Recording interrupted after hardware encoder failure; partial recording was recovered. You can retry with Software encoding.".to_owned()

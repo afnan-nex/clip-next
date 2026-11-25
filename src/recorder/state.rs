@@ -186,6 +186,9 @@ pub struct RecordingTelemetry {
     pub encoded_fps: f32,
     pub dropped_frames: u64,
     pub bytes_written: u64,
+    pub file_size_bytes: u64,
+    pub width: u32,
+    pub height: u32,
     pub active_encoder: Option<String>,
     pub output_path: Option<PathBuf>,
     pub notice: Option<String>,
@@ -255,5 +258,13 @@ mod tests {
             assert!(!preset.label().is_empty());
         }
         assert_eq!(QualityPreset::from_setting("unknown"), QualityPreset::Balanced);
+    }
+
+    #[test]
+    fn recording_telemetry_default_initializes_zero_dimensions_and_size() {
+        let telemetry = RecordingTelemetry::default();
+        assert_eq!(telemetry.width, 0);
+        assert_eq!(telemetry.height, 0);
+        assert_eq!(telemetry.file_size_bytes, 0);
     }
 }
