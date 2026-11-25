@@ -259,7 +259,7 @@ impl RecordingSessionHandle {
             can_retry_software: false,
         }));
 
-        let pacer_thread = spawn_pacer_thread(
+        let pacer_thread = match spawn_pacer_thread(
             fps,
             pipe_w,
             pipe_h,
@@ -268,7 +268,14 @@ impl RecordingSessionHandle {
             Arc::clone(&paused_flag),
             Arc::clone(&pacer_stop),
             Arc::clone(&status),
-        )?;
+        ) {
+            Ok(handle) => handle,
+            Err(err) => {
+                drop(writer);
+                let _ = std::fs::remove_file(&paths.part_path);
+                return Err(err);
+            }
+        };
 
         let fallback_ctx = FallbackRuntimeContext {
             settings: config.settings.clone(),
@@ -339,6 +346,13 @@ impl RecordingSessionHandle {
 
     /// Pause recording (freezes CFR pacer emission and begins accumulating QPC pause offset).
     pub fn pause(&self) -> Result<(), String> {
+        {
+            let mut guard = self
+                .status
+                .lock()
+                .map_err(|_| "Recording status lock poisoned".to_owned())?;
+            guard.telemetry.state.transition_to(RecordingState::Paused)?;
+        }
         self.paused_flag.store(true, Ordering::Release);
         self.cmd_tx
             .send(SessionCommand::Pause)
@@ -347,6 +361,16 @@ impl RecordingSessionHandle {
 
     /// Resume recording (accumulates paused QPC duration and resumes continuous timestamps).
     pub fn resume(&self) -> Result<(), String> {
+        {
+            let mut guard = self
+                .status
+                .lock()
+                .map_err(|_| "Recording status lock poisoned".to_owned())?;
+            guard
+                .telemetry
+                .state
+                .transition_to(RecordingState::Recording)?;
+        }
         self.paused_flag.store(false, Ordering::Release);
         self.cmd_tx
             .send(SessionCommand::Resume)
@@ -456,21 +480,25 @@ async fn run_session_loop(
 
     loop {
         tokio::select! {
-            Some(cmd) = cmd_rx.recv() => {
-                match cmd {
-                    SessionCommand::Pause => {
+            maybe_cmd = cmd_rx.recv() => {
+                match maybe_cmd {
+                    Some(SessionCommand::Pause) => {
                         paused_flag.store(true, Ordering::Release);
                         transition_status_state(&status, RecordingState::Paused);
                     }
-                    SessionCommand::Resume => {
+                    Some(SessionCommand::Resume) => {
                         paused_flag.store(false, Ordering::Release);
                         transition_status_state(&status, RecordingState::Recording);
                     }
-                    SessionCommand::Stop => {
+                    Some(SessionCommand::Stop) | None => {
                         stop_requested = true;
                         break;
                     }
                 }
+            }
+            _ = cancel_token.cancelled() => {
+                stop_requested = true;
+                break;
             }
             _ = poll_interval.tick() => {
                 let progress = writer.progress_snapshot();
@@ -573,6 +601,22 @@ async fn run_session_loop(
 
     let report = writer.stop().await;
     ffmpeg_pid.store(0, Ordering::Release);
+
+    if stop_requested && report.frames_written == 0 && !report.success {
+        let _ = std::fs::remove_file(&paths.part_path);
+        if let Ok(mut guard) = status.lock() {
+            let _ = guard.telemetry.state.transition_to(RecordingState::Completed);
+            guard.telemetry.output_path = None;
+            guard.telemetry.bytes_written = 0;
+            guard.telemetry.dropped_frames = report.dropped_frames;
+            guard.telemetry.error = None;
+            guard.telemetry.notice =
+                Some("Recording stopped before any frame was captured; no file was saved.".to_owned());
+            guard.recovery_file_path = None;
+            guard.can_retry_software = false;
+        }
+        return;
+    }
 
     if stop_requested && report.success && paths.part_path.exists() {
         match finalize_atomic_rename(&paths.part_path, &paths.final_path) {
