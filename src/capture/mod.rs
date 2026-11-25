@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod display_capture;
 pub mod enumeration;
 pub mod preview;
 pub mod window_capture;
