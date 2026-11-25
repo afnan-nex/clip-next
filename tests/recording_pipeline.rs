@@ -2,16 +2,18 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::time::Duration;
 
+use ringbuf::HeapRb;
+use ringbuf::traits::{Producer, Split};
 use serde_json::Value;
 use tempfile::TempDir;
 
 use universal_recorder::capture::backend::RawCaptureFrame;
 use universal_recorder::recorder::{
-    NamedPipeVideoWriter, QpcCfrPacer, RecordingFrameSlot, RecordingSessionConfig,
+    AudioCodec, NamedPipeVideoWriter, QpcCfrPacer, RecordingFrameSlot, RecordingSessionConfig,
     RecordingSessionHandle, RecordingState, compute_target_dimensions, normalize_bgra_frame,
 };
 use universal_recorder::storage::{AppPaths, RecordingSettings};
-use universal_recorder::utils::{ActiveBackend, QpcClock};
+use universal_recorder::utils::{ActiveBackend, AudioOutputMode, QpcClock};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -388,5 +390,135 @@ async fn unexpected_ffmpeg_kill_preserves_and_recovers_playable_mkv() {
     } else {
         assert_eq!(final_status.telemetry.state, RecordingState::Failed);
         assert!(final_status.telemetry.error.is_some());
+    }
+}
+
+fn synthetic_stereo_tone(sample_rate: u32, freq_hz: f32, duration_ms: u32) -> Vec<f32> {
+    let frames = (sample_rate as usize * duration_ms as usize) / 1000;
+    let mut out = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let t = i as f32 / sample_rate as f32;
+        let sample = 0.25 * (2.0 * std::f32::consts::PI * freq_hz * t).sin();
+        out.push(sample);
+        out.push(sample);
+    }
+    out
+}
+
+#[tokio::test]
+async fn all_five_audio_output_modes_mux_expected_streams_with_bundled_ffmpeg() {
+    let paths = AppPaths::resolve().expect("resolve bundled ffmpeg/ffprobe");
+    let cases = [
+        (AudioOutputMode::Combined, "mp4", AudioCodec::Aac, 1usize, Some("aac")),
+        (
+            AudioOutputMode::SeparateTracks,
+            "mkv",
+            AudioCodec::Opus,
+            2usize,
+            Some("opus"),
+        ),
+        (AudioOutputMode::SystemOnly, "mp4", AudioCodec::Aac, 1usize, Some("aac")),
+        (AudioOutputMode::MicOnly, "mkv", AudioCodec::Aac, 1usize, Some("aac")),
+        (AudioOutputMode::None, "mp4", AudioCodec::Aac, 0usize, None),
+    ];
+
+    for (mode, format, audio_codec, expected_audio_streams, expected_audio_codec) in cases {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let settings = RecordingSettings {
+            format: format.to_owned(),
+            video_codec: "h264".to_owned(),
+            fps: 15,
+            quality_preset: "very_low".to_owned(),
+            output_directory: temp_dir.path().to_path_buf(),
+            ..Default::default()
+        };
+
+        let mut cfg = RecordingSessionConfig::new(
+            paths.ffmpeg_exe().to_path_buf(),
+            settings,
+            "software".to_owned(),
+            5,
+            None,
+            320,
+            240,
+        );
+        cfg.min_free_bytes = 1024;
+        cfg.audio_mode = mode;
+        cfg.audio_codec = audio_codec;
+        cfg.audio_sample_rate = 48_000;
+
+        let mut sys_prod = if mode.uses_system() {
+            let (prod, cons) = HeapRb::<f32>::new(48_000 * 2).split();
+            cfg.system_audio_rx = Some(cons);
+            Some(prod)
+        } else {
+            None
+        };
+        let mut mic_prod = if mode.uses_mic() {
+            let (prod, cons) = HeapRb::<f32>::new(48_000 * 2).split();
+            cfg.mic_audio_rx = Some(cons);
+            Some(prod)
+        } else {
+            None
+        };
+
+        if let Some(prod) = sys_prod.as_mut() {
+            let tone = synthetic_stereo_tone(48_000, 440.0, 400);
+            let _ = prod.push_slice(&tone);
+        }
+        if let Some(prod) = mic_prod.as_mut() {
+            let tone = synthetic_stereo_tone(48_000, 880.0, 400);
+            let _ = prod.push_slice(&tone);
+        }
+
+        let mut handle = RecordingSessionHandle::start(cfg)
+            .await
+            .unwrap_or_else(|e| panic!("RecordingSessionHandle::start failed for {mode:?}: {e}"));
+        let slot = handle.frame_slot();
+        let clock = QpcClock::new();
+
+        for i in 0..8u8 {
+            slot.push_latest(synthetic_bgra_frame(320, 240, i.wrapping_mul(30), clock.now_hns()));
+            tokio::time::sleep(Duration::from_millis(55)).await;
+        }
+
+        let final_status = handle.stop().await;
+        assert_eq!(
+            final_status.telemetry.state,
+            RecordingState::Completed,
+            "mode={mode:?}, error={:?}",
+            final_status.telemetry.error
+        );
+        let output_path = final_status
+            .telemetry
+            .output_path
+            .expect("output_path must exist");
+        assert!(output_path.is_file());
+
+        let json = ffprobe_json(paths.ffprobe_exe(), &output_path);
+        let streams = json["streams"].as_array().expect("streams array");
+        let video_streams: Vec<&Value> = streams
+            .iter()
+            .filter(|s| s["codec_type"] == "video")
+            .collect();
+        let audio_streams: Vec<&Value> = streams
+            .iter()
+            .filter(|s| s["codec_type"] == "audio")
+            .collect();
+
+        assert_eq!(video_streams.len(), 1, "expected 1 video stream for {mode:?}");
+        assert_eq!(
+            audio_streams.len(),
+            expected_audio_streams,
+            "unexpected audio stream count for {mode:?}: {streams:?}"
+        );
+        if let Some(codec_name) = expected_audio_codec {
+            for audio in audio_streams {
+                assert_eq!(
+                    audio["codec_name"], codec_name,
+                    "unexpected audio codec for {mode:?}"
+                );
+            }
+        }
     }
 }

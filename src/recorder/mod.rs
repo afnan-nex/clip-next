@@ -10,18 +10,24 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle as StdJoinHandle;
 use std::time::Duration;
 
+use ringbuf::{HeapCons, HeapRb};
+use ringbuf::traits::Split;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::audio::pacer::QpcAudioPacer;
 use crate::storage::{RecordingSettings, validate_output_directory};
-use crate::utils::{DiscoveryReport, QpcClock};
+use crate::utils::{AudioOutputMode, DiscoveryReport, QpcClock};
 
 pub use pacer::{
     MAX_FPS, MIN_FPS, QpcCfrPacer, RecordingFrameSlot, compute_target_dimensions,
     ensure_even_dimension, normalize_bgra_frame, validate_fps,
 };
-pub use pipe_writer::{BoundedPipeQueue, NamedPipeVideoWriter, PipeProgress, PipeStopReport};
+pub use pipe_writer::{
+    AudioPipeKind, AudioPipeSpec, BoundedPipeQueue, NamedPipeVideoWriter, PipeProgress,
+    PipeStopReport, build_audio_pipe_specs,
+};
 pub use presets::{
     AudioCodec, ContainerFormat, RecordingEncodeConfig, VideoCodec, build_ffmpeg_output_args,
     build_ffmpeg_recording_args, is_hardware_encoder, resolve_encoder_chain,
@@ -36,7 +42,6 @@ pub use state::{QualityPreset, RecordingState, RecordingTelemetry};
 const DEFAULT_MIN_FREE_BYTES: u64 = 100 * 1024 * 1024;
 
 /// Configuration required to start a `RecordingSessionHandle`.
-#[derive(Debug, Clone)]
 pub struct RecordingSessionConfig {
     pub ffmpeg_exe: PathBuf,
     pub settings: RecordingSettings,
@@ -49,10 +54,20 @@ pub struct RecordingSessionConfig {
     pub encoder_chain_override: Option<Vec<String>>,
     /// Minimum free disk space required before starting.
     pub min_free_bytes: u64,
+    /// Audio output routing mode (`Combined`, `SeparateTracks`, `SystemOnly`, `MicOnly`, `None`).
+    pub audio_mode: AudioOutputMode,
+    /// Audio encoder codec (`Aac` for MP4, `Aac` or `Opus` for MKV).
+    pub audio_codec: AudioCodec,
+    /// Target audio sample rate in Hz (`48000` or `44100`).
+    pub audio_sample_rate: u32,
+    /// Optional SPSC ring buffer consumer for system loopback audio (falls back to silence if `None`).
+    pub system_audio_rx: Option<HeapCons<f32>>,
+    /// Optional SPSC ring buffer consumer for microphone audio (falls back to silence if `None`).
+    pub mic_audio_rx: Option<HeapCons<f32>>,
 }
 
 impl RecordingSessionConfig {
-    /// Creates a session configuration with default 100 MiB free-space threshold.
+    /// Creates a session configuration with default 100 MiB free-space threshold and `AudioOutputMode::None`.
     pub fn new(
         ffmpeg_exe: PathBuf,
         settings: RecordingSettings,
@@ -72,6 +87,11 @@ impl RecordingSessionConfig {
             source_height,
             encoder_chain_override: None,
             min_free_bytes: DEFAULT_MIN_FREE_BYTES,
+            audio_mode: AudioOutputMode::None,
+            audio_codec: AudioCodec::Aac,
+            audio_sample_rate: 48_000,
+            system_audio_rx: None,
+            mic_audio_rx: None,
         }
     }
 }
@@ -158,6 +178,17 @@ impl RecordingSessionHandle {
         let mut last_startup_err = String::new();
         let mut remaining_encoders: Vec<String> = Vec::new();
 
+        let audio_mode = config.audio_mode;
+        let audio_codec = config.audio_codec;
+        let audio_sample_rate = if config.audio_sample_rate == 44100 {
+            44100
+        } else {
+            48000
+        };
+        let audio_specs = build_audio_pipe_specs(audio_mode, audio_sample_rate, 16);
+        let mut system_audio_rx = config.system_audio_rx;
+        let mut mic_audio_rx = config.mic_audio_rx;
+
         for (idx, encoder_id) in encoder_chain.iter().enumerate() {
             if cancel_token.is_cancelled() {
                 last_startup_err = "Recording startup cancelled".to_owned();
@@ -175,18 +206,19 @@ impl RecordingSessionHandle {
                 pipe_h,
                 out_w,
                 out_h,
-                audio_mode: crate::utils::AudioOutputMode::None,
-                audio_codec: AudioCodec::Aac,
+                audio_mode,
+                audio_codec,
                 output_path: &paths.part_path,
             };
             let output_args = build_ffmpeg_output_args(&encode_cfg)?;
 
-            match NamedPipeVideoWriter::start_with_cancel(
+            match NamedPipeVideoWriter::start_with_audio_cancel(
                 &config.ffmpeg_exe,
                 pipe_w,
                 pipe_h,
                 fps,
                 config.frame_queue_limit,
+                &audio_specs,
                 output_args,
                 cancel_token.clone(),
             )
@@ -242,8 +274,12 @@ impl RecordingSessionHandle {
         let ffmpeg_pid = Arc::new(AtomicU32::new(writer.ffmpeg_pid().unwrap_or(0)));
         let frame_slot = Arc::new(RecordingFrameSlot::new());
         let pipe_queue_slot = Arc::new(Mutex::new(writer.queue()));
+        let system_audio_queue_slot = Arc::new(Mutex::new(writer.system_audio_queue()));
+        let mic_audio_queue_slot = Arc::new(Mutex::new(writer.mic_audio_queue()));
         let paused_flag = Arc::new(AtomicBool::new(false));
         let pacer_stop = Arc::new(AtomicBool::new(false));
+        let session_clock = QpcClock::new();
+        let session_start_hns = session_clock.now_hns();
 
         let status = Arc::new(Mutex::new(RecordingSessionStatus {
             telemetry: RecordingTelemetry {
@@ -265,6 +301,7 @@ impl RecordingSessionHandle {
             fps,
             pipe_w,
             pipe_h,
+            session_start_hns,
             Arc::clone(&frame_slot),
             Arc::clone(&pipe_queue_slot),
             Arc::clone(&paused_flag),
@@ -279,6 +316,31 @@ impl RecordingSessionHandle {
             }
         };
 
+        let audio_pacer_thread = if audio_mode != AudioOutputMode::None {
+            match spawn_audio_pacer_thread(
+                audio_mode,
+                audio_sample_rate,
+                session_start_hns,
+                system_audio_rx.take(),
+                mic_audio_rx.take(),
+                Arc::clone(&system_audio_queue_slot),
+                Arc::clone(&mic_audio_queue_slot),
+                Arc::clone(&paused_flag),
+                Arc::clone(&pacer_stop),
+            ) {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    pacer_stop.store(true, Ordering::Release);
+                    let _ = pacer_thread.join();
+                    drop(writer);
+                    let _ = std::fs::remove_file(&paths.part_path);
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
         let fallback_ctx = FallbackRuntimeContext {
             settings: config.settings.clone(),
             container,
@@ -289,6 +351,9 @@ impl RecordingSessionHandle {
             pipe_h,
             out_w,
             out_h,
+            audio_mode,
+            audio_codec,
+            audio_specs,
             frame_queue_limit: config.frame_queue_limit,
             remaining_encoders,
         };
@@ -302,9 +367,12 @@ impl RecordingSessionHandle {
             paths,
             fallback_ctx,
             pipe_queue_slot,
+            system_audio_queue_slot,
+            mic_audio_queue_slot,
             paused_flag.clone(),
             pacer_stop,
             pacer_thread,
+            audio_pacer_thread,
             ffmpeg_pid.clone(),
             status.clone(),
             cmd_rx,
@@ -399,6 +467,9 @@ struct FallbackRuntimeContext {
     pipe_h: u32,
     out_w: u32,
     out_h: u32,
+    audio_mode: AudioOutputMode,
+    audio_codec: AudioCodec,
+    audio_specs: Vec<AudioPipeSpec>,
     frame_queue_limit: usize,
     remaining_encoders: Vec<String>,
 }
@@ -408,6 +479,7 @@ fn spawn_pacer_thread(
     fps: u32,
     pipe_w: u32,
     pipe_h: u32,
+    session_start_hns: u64,
     frame_slot: Arc<RecordingFrameSlot>,
     pipe_queue_slot: Arc<Mutex<BoundedPipeQueue>>,
     paused_flag: Arc<AtomicBool>,
@@ -418,7 +490,7 @@ fn spawn_pacer_thread(
         .name("ur-pacer".to_owned())
         .spawn(move || {
             let clock = QpcClock::new();
-            let mut pacer = QpcCfrPacer::new(fps, clock.now_hns());
+            let mut pacer = QpcCfrPacer::new(fps, session_start_hns);
             let mut scratch = Vec::new();
             let mut was_paused = false;
 
@@ -460,6 +532,66 @@ fn spawn_pacer_thread(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn spawn_audio_pacer_thread(
+    audio_mode: AudioOutputMode,
+    sample_rate: u32,
+    session_start_hns: u64,
+    system_rx: Option<HeapCons<f32>>,
+    mic_rx: Option<HeapCons<f32>>,
+    system_queue_slot: Arc<Mutex<Option<BoundedPipeQueue>>>,
+    mic_queue_slot: Arc<Mutex<Option<BoundedPipeQueue>>>,
+    paused_flag: Arc<AtomicBool>,
+    pacer_stop: Arc<AtomicBool>,
+) -> Result<StdJoinHandle<()>, String> {
+    std::thread::Builder::new()
+        .name("ur-audio-pacer".to_owned())
+        .spawn(move || {
+            let clock = QpcClock::new();
+            let mut sys_state = if audio_mode.uses_system() {
+                let rx = system_rx.unwrap_or_else(|| HeapRb::<f32>::new(2).split().1);
+                let pacer = QpcAudioPacer::new(sample_rate, session_start_hns, Arc::clone(&paused_flag));
+                Some((pacer, rx, Vec::with_capacity(7680)))
+            } else {
+                None
+            };
+            let mut mic_state = if audio_mode.uses_mic() {
+                let rx = mic_rx.unwrap_or_else(|| HeapRb::<f32>::new(2).split().1);
+                let pacer = QpcAudioPacer::new(sample_rate, session_start_hns, Arc::clone(&paused_flag));
+                Some((pacer, rx, Vec::with_capacity(7680)))
+            } else {
+                None
+            };
+
+            while !pacer_stop.load(Ordering::Acquire) {
+                let now_hns = clock.now_hns();
+
+                if let Some((pacer, rx, scratch)) = sys_state.as_mut() {
+                    while pacer.poll_chunk_into(now_hns, rx, scratch) {
+                        if let Ok(guard) = system_queue_slot.lock()
+                            && let Some(q) = guard.as_ref()
+                        {
+                            q.push_drop_oldest(scratch.clone());
+                        }
+                    }
+                }
+
+                if let Some((pacer, rx, scratch)) = mic_state.as_mut() {
+                    while pacer.poll_chunk_into(now_hns, rx, scratch) {
+                        if let Ok(guard) = mic_queue_slot.lock()
+                            && let Some(q) = guard.as_ref()
+                        {
+                            q.push_drop_oldest(scratch.clone());
+                        }
+                    }
+                }
+
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+        .map_err(|err| format!("Failed to spawn ur-audio-pacer thread: {err}"))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_session_loop(
     mut writer: NamedPipeVideoWriter,
     ffmpeg_exe: PathBuf,
@@ -468,9 +600,12 @@ async fn run_session_loop(
     paths: RecordingFilePaths,
     mut fallback_ctx: FallbackRuntimeContext,
     pipe_queue_slot: Arc<Mutex<BoundedPipeQueue>>,
+    system_audio_queue_slot: Arc<Mutex<Option<BoundedPipeQueue>>>,
+    mic_audio_queue_slot: Arc<Mutex<Option<BoundedPipeQueue>>>,
     paused_flag: Arc<AtomicBool>,
     pacer_stop: Arc<AtomicBool>,
     pacer_thread: StdJoinHandle<()>,
+    audio_pacer_thread: Option<StdJoinHandle<()>>,
     ffmpeg_pid: Arc<AtomicU32>,
     status: Arc<Mutex<RecordingSessionStatus>>,
     mut cmd_rx: mpsc::UnboundedReceiver<SessionCommand>,
@@ -535,17 +670,18 @@ async fn run_session_loop(
                                 pipe_h: fallback_ctx.pipe_h,
                                 out_w: fallback_ctx.out_w,
                                 out_h: fallback_ctx.out_h,
-                                audio_mode: crate::utils::AudioOutputMode::None,
-                                audio_codec: AudioCodec::Aac,
+                                audio_mode: fallback_ctx.audio_mode,
+                                audio_codec: fallback_ctx.audio_codec,
                                 output_path: &paths.part_path,
                             };
                             if let Ok(output_args) = build_ffmpeg_output_args(&encode_cfg)
-                                && let Ok(new_writer) = NamedPipeVideoWriter::start_with_cancel(
+                                && let Ok(new_writer) = NamedPipeVideoWriter::start_with_audio_cancel(
                                     &ffmpeg_exe,
                                     fallback_ctx.pipe_w,
                                     fallback_ctx.pipe_h,
                                     fallback_ctx.fps,
                                     fallback_ctx.frame_queue_limit,
+                                    &fallback_ctx.audio_specs,
                                     output_args,
                                     cancel_token.clone(),
                                 )
@@ -562,6 +698,12 @@ async fn run_session_loop(
                                 );
                                 if let Ok(mut queue_guard) = pipe_queue_slot.lock() {
                                     *queue_guard = new_writer.queue();
+                                }
+                                if let Ok(mut sys_guard) = system_audio_queue_slot.lock() {
+                                    *sys_guard = new_writer.system_audio_queue();
+                                }
+                                if let Ok(mut mic_guard) = mic_audio_queue_slot.lock() {
+                                    *mic_guard = new_writer.mic_audio_queue();
                                 }
                                 ffmpeg_pid.store(new_writer.ffmpeg_pid().unwrap_or(0), Ordering::Release);
                                 active_encoder = next_encoder.clone();
@@ -595,6 +737,9 @@ async fn run_session_loop(
     pacer_stop.store(true, Ordering::Release);
     let _ = tokio::task::spawn_blocking(move || {
         let _ = pacer_thread.join();
+        if let Some(audio_thread) = audio_pacer_thread {
+            let _ = audio_thread.join();
+        }
     })
     .await;
 
