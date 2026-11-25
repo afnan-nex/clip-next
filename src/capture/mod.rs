@@ -9,7 +9,7 @@ pub mod window_capture;
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,7 @@ pub use preview::{PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH, PreviewSlot, downscale_
 pub use window_capture::WgcWindowCapture;
 
 use crate::capture::backend::{CaptureBackend, CaptureStopHandle, RawCaptureFrame};
+use crate::recorder::RecordingFrameSlot;
 use crate::utils::{
     AppSnapshot, QpcClock, SelectedSource, WindowId,
 };
@@ -51,9 +52,10 @@ pub fn restore_minimized_window(window_id: WindowId) -> bool {
 
 /// Manages an active native capture session (`WgcWindowCapture` or `DxgiDisplayCapture`),
 /// running `FrameFreshnessMonitor`, minimized-window `PrintWindow` probing (`D-02`),
-/// and capacity-1 `PreviewSlot` publishing (`D-05`).
+/// capacity-1 `PreviewSlot` publishing (`D-05`), and non-blocking `RecordingFrameSlot` forwarding.
 pub struct CaptureManagerHandle {
     stop_handle: CaptureStopHandle,
+    recording_sink: Arc<Mutex<Option<Arc<RecordingFrameSlot>>>>,
 }
 
 impl CaptureManagerHandle {
@@ -65,10 +67,31 @@ impl CaptureManagerHandle {
         snapshot: Arc<RwLock<AppSnapshot>>,
         ui_ctx_slot: Arc<OnceLock<egui::Context>>,
     ) -> Self {
+        Self::start_with_recording_sink(
+            source,
+            cursor_visible,
+            preview_slot,
+            None,
+            snapshot,
+            ui_ctx_slot,
+        )
+    }
+
+    /// Starts a live capture session with an optional `RecordingFrameSlot` attached immediately.
+    pub fn start_with_recording_sink(
+        source: SelectedSource,
+        cursor_visible: bool,
+        preview_slot: Arc<PreviewSlot>,
+        initial_sink: Option<Arc<RecordingFrameSlot>>,
+        snapshot: Arc<RwLock<AppSnapshot>>,
+        ui_ctx_slot: Arc<OnceLock<egui::Context>>,
+    ) -> Self {
         let stop_requested = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop_requested);
         let snapshot_err = Arc::clone(&snapshot);
         let ui_ctx_err = Arc::clone(&ui_ctx_slot);
+        let recording_sink = Arc::new(Mutex::new(initial_sink));
+        let sink_for_worker = Arc::clone(&recording_sink);
 
         let stop_handle = match thread::Builder::new()
             .name("ur-capture-manager".to_string())
@@ -78,6 +101,7 @@ impl CaptureManagerHandle {
                     cursor_visible,
                     &stop_flag,
                     &preview_slot,
+                    &sink_for_worker,
                     &snapshot,
                     &ui_ctx_slot,
                 );
@@ -95,12 +119,33 @@ impl CaptureManagerHandle {
             }
         };
 
-        Self { stop_handle }
+        Self {
+            stop_handle,
+            recording_sink,
+        }
+    }
+
+    /// Attaches or detaches the non-blocking `RecordingFrameSlot` sink.
+    pub fn set_recording_sink(&self, sink: Option<Arc<RecordingFrameSlot>>) {
+        if let Ok(mut guard) = self.recording_sink.lock() {
+            *guard = sink;
+        }
     }
 
     /// Deterministically stops the active capture session and joins its worker thread.
     pub fn stop(&mut self) {
+        self.set_recording_sink(None);
         self.stop_handle.stop();
+    }
+}
+
+fn forward_frame_to_recording_sink(
+    recording_sink: &Mutex<Option<Arc<RecordingFrameSlot>>>,
+    frame: RawCaptureFrame,
+) {
+    let sink = recording_sink.lock().ok().and_then(|guard| guard.clone());
+    if let Some(slot) = sink {
+        slot.push_latest(frame);
     }
 }
 
@@ -109,6 +154,7 @@ fn run_capture_manager_loop(
     cursor_visible: bool,
     stop_flag: &AtomicBool,
     preview_slot: &PreviewSlot,
+    recording_sink: &Mutex<Option<Arc<RecordingFrameSlot>>>,
     snapshot: &RwLock<AppSnapshot>,
     ui_ctx_slot: &OnceLock<egui::Context>,
 ) {
@@ -177,12 +223,15 @@ fn run_capture_manager_loop(
                     frame_published = preview_slot.publish(preview);
                 }
 
+                forward_frame_to_recording_sink(recording_sink, frame);
+
                 if maybe_probe_minimized(
                     &source,
                     is_minimized,
                     &clock,
                     &mut monitor,
                     preview_slot,
+                    recording_sink,
                 ) {
                     frame_published = true;
                 }
@@ -197,6 +246,7 @@ fn run_capture_manager_loop(
                     &clock,
                     &mut monitor,
                     preview_slot,
+                    recording_sink,
                 );
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -234,6 +284,7 @@ fn maybe_probe_minimized(
     clock: &QpcClock,
     monitor: &mut FrameFreshnessMonitor,
     preview_slot: &PreviewSlot,
+    recording_sink: &Mutex<Option<Arc<RecordingFrameSlot>>>,
 ) -> bool {
     let now_hns = clock.now_hns();
     if let SelectedSource::Window(win) = source
@@ -244,21 +295,43 @@ fn maybe_probe_minimized(
         let status_after = monitor.on_minimized_probe_result(&outcome, probe_now_hns);
 
         if status_after != CaptureStatus::Frozen
-            && preview_slot.is_enabled()
             && let MinimizedProbeOutcome::Frame {
                 width,
                 height,
                 bgra,
             } = outcome
-            && let Some(preview) = downscale_bgra_to_rgba(
-                &bgra,
-                width,
-                height,
-                PREVIEW_MAX_WIDTH,
-                PREVIEW_MAX_HEIGHT,
-            )
         {
-            return preview_slot.publish(preview);
+            let mut preview_published = false;
+            if preview_slot.is_enabled()
+                && let Some(preview) = downscale_bgra_to_rgba(
+                    &bgra,
+                    width,
+                    height,
+                    PREVIEW_MAX_WIDTH,
+                    PREVIEW_MAX_HEIGHT,
+                )
+            {
+                preview_published = preview_slot.publish(preview);
+            }
+
+            let has_sink = recording_sink
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .is_some();
+            if has_sink {
+                forward_frame_to_recording_sink(
+                    recording_sink,
+                    RawCaptureFrame {
+                        width,
+                        height,
+                        bgra,
+                        qpc_hns: probe_now_hns,
+                        backend: ActiveBackend::PrintWindow,
+                    },
+                );
+            }
+            return preview_published;
         }
     }
     false
@@ -280,5 +353,28 @@ fn push_capture_snapshot(
     }
     if let Some(ctx) = ui_ctx_slot.get() {
         ctx.request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_sink_receives_frames_independently_of_preview() {
+        let sink_holder: Mutex<Option<Arc<RecordingFrameSlot>>> = Mutex::new(None);
+        let slot = Arc::new(RecordingFrameSlot::new());
+        *sink_holder.lock().expect("lock") = Some(Arc::clone(&slot));
+
+        let frame = RawCaptureFrame {
+            width: 4,
+            height: 4,
+            bgra: vec![0xAA; 64],
+            qpc_hns: 123_456,
+            backend: ActiveBackend::Wgc,
+        };
+        forward_frame_to_recording_sink(&sink_holder, frame.clone());
+        let popped = slot.take_latest().expect("frame should be forwarded");
+        assert_eq!(popped, frame);
     }
 }

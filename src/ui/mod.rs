@@ -31,6 +31,12 @@ pub enum UiAction {
     SelectSource(SelectedSource),
     SetPreviewEnabled(bool),
     RestoreMinimizedWindow(crate::utils::WindowId),
+    StartRecording,
+    PauseRecording,
+    ResumeRecording,
+    StopRecording,
+    RetrySoftwareRecording,
+    DismissRecordingNotice,
 }
 
 /// UI-thread state for Capture Sources filtering, auto-refresh, and bounded icon texture caching.

@@ -9,11 +9,12 @@ use tokio_util::sync::CancellationToken;
 use crate::capture::enumeration::EnumerationResult;
 use crate::capture::{CaptureManagerHandle, PreviewSlot};
 use crate::encoder::discovery;
+use crate::recorder::{RecordingSessionConfig, RecordingSessionHandle, RecordingSessionStatus};
 use crate::storage::{self, AppPaths, AppSettings, DEFAULT_MIN_FREE_BYTES};
 use crate::ui::{self, PreviewPresenter, SourcesUiState, UiAction};
 use crate::utils::{
     AppSnapshot, CaptureMetrics, CaptureStatus, ComMtaGuard, EncoderStatus, NavView,
-    SelectedSource, UiCommand,
+    RecordingState, RecordingTelemetry, SelectedSource, UiCommand,
 };
 
 /// Internal coordinator commands sent from the STA UI thread to the MTA Tokio worker.
@@ -168,6 +169,16 @@ impl UniversalRecorderApp {
             UiAction::RestoreMinimizedWindow(id) => Some(CoordinatorCommand::Ui(
                 UiCommand::RestoreMinimizedWindow(id),
             )),
+            UiAction::StartRecording => Some(CoordinatorCommand::Ui(UiCommand::StartRecording)),
+            UiAction::PauseRecording => Some(CoordinatorCommand::Ui(UiCommand::PauseRecording)),
+            UiAction::ResumeRecording => Some(CoordinatorCommand::Ui(UiCommand::ResumeRecording)),
+            UiAction::StopRecording => Some(CoordinatorCommand::Ui(UiCommand::StopRecording)),
+            UiAction::RetrySoftwareRecording => {
+                Some(CoordinatorCommand::Ui(UiCommand::RetrySoftwareRecording))
+            }
+            UiAction::DismissRecordingNotice => {
+                Some(CoordinatorCommand::Ui(UiCommand::DismissRecordingNotice))
+            }
             UiAction::SelectView(_) => None,
         }
     }
@@ -243,6 +254,20 @@ impl UniversalRecorderApp {
                         );
                     }
                 }
+                UiAction::StartRecording
+                | UiAction::PauseRecording
+                | UiAction::ResumeRecording
+                | UiAction::StopRecording
+                | UiAction::RetrySoftwareRecording
+                | UiAction::DismissRecordingNotice => {
+                    if let Some(cmd) = Self::translate_action(action)
+                        && self.cmd_tx.try_send(cmd).is_err()
+                    {
+                        tracing::warn!(
+                            "Coordinator command channel full or disconnected; dropping recording action"
+                        );
+                    }
+                }
                 UiAction::SaveSettings(settings) => {
                     // Coalesce rapid settings edits so the latest value is never lost.
                     self.pending_save = Some(settings);
@@ -315,6 +340,10 @@ impl eframe::App for UniversalRecorderApp {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 
+        if snapshot.recording_state.is_active() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+
         if !actions.is_empty() {
             self.handle_actions(actions, &ctx);
         }
@@ -344,6 +373,9 @@ async fn run_coordinator_loop(
 ) {
     let mut current_settings = initial_settings;
     let mut active_capture: Option<CaptureManagerHandle> = None;
+    let mut active_recording: Option<RecordingSessionHandle> = None;
+    let mut telemetry_tick = tokio::time::interval(Duration::from_millis(200));
+    telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // 1. Startup output directory validation
     run_disk_validation(
@@ -376,6 +408,16 @@ async fn run_coordinator_loop(
                     tracing::debug!("MTA coordinator channel closed");
                     break;
                 }
+            },
+            _ = telemetry_tick.tick(), if active_recording.is_some() => {
+                poll_active_recording(
+                    &mut active_recording,
+                    &mut active_capture,
+                    &current_settings,
+                    &snapshot,
+                    &ui_ctx_slot,
+                ).await;
+                continue;
             }
         };
 
@@ -393,6 +435,18 @@ async fn run_coordinator_loop(
                 }
             }
             CoordinatorCommand::Ui(UiCommand::SelectSource(source)) => {
+                if active_recording.is_some() {
+                    tracing::warn!("Ignoring SelectSource while recording is active");
+                    if let Ok(mut guard) = snapshot.write() {
+                        guard.recording_notice = Some(
+                            "Stop the active recording before switching capture sources."
+                                .to_string(),
+                        );
+                    }
+                    notify_ui(&ui_ctx_slot);
+                    continue;
+                }
+
                 if let Some(mut handle) = active_capture.take() {
                     handle.stop();
                 }
@@ -427,14 +481,21 @@ async fn run_coordinator_loop(
                     .and_then(|g| g.selected_source.clone());
 
                 if !enabled {
-                    if let Some(mut handle) = active_capture.take() {
-                        handle.stop();
-                    }
                     preview_slot.clear();
-                    if let Ok(mut guard) = snapshot.write() {
-                        guard.preview_enabled = false;
-                        guard.capture_status = CaptureStatus::Available;
-                        guard.capture_metrics = CaptureMetrics::default();
+                    if active_recording.is_some() {
+                        // Keep active_capture running for the recording pipeline even with preview off.
+                        if let Ok(mut guard) = snapshot.write() {
+                            guard.preview_enabled = false;
+                        }
+                    } else {
+                        if let Some(mut handle) = active_capture.take() {
+                            handle.stop();
+                        }
+                        if let Ok(mut guard) = snapshot.write() {
+                            guard.preview_enabled = false;
+                            guard.capture_status = CaptureStatus::Available;
+                            guard.capture_metrics = CaptureMetrics::default();
+                        }
                     }
                 } else {
                     if let Ok(mut guard) = snapshot.write() {
@@ -443,10 +504,12 @@ async fn run_coordinator_loop(
                     if active_capture.is_none()
                         && let Some(source) = current_source
                     {
-                        active_capture = Some(CaptureManagerHandle::start(
+                        let sink = active_recording.as_ref().map(|r| r.frame_slot());
+                        active_capture = Some(CaptureManagerHandle::start_with_recording_sink(
                             source,
                             current_settings.recording.cursor_visible,
                             Arc::clone(&preview_slot),
+                            sink,
                             Arc::clone(&snapshot),
                             Arc::clone(&ui_ctx_slot),
                         ));
@@ -479,14 +542,63 @@ async fn run_coordinator_loop(
                 }
                 notify_ui(&ui_ctx_slot);
             }
-            CoordinatorCommand::Ui(
-                UiCommand::StartRecording
-                | UiCommand::PauseRecording
-                | UiCommand::ResumeRecording
-                | UiCommand::StopRecording
-                | UiCommand::RetrySoftwareRecording,
-            ) => {
-                tracing::debug!("recording command received; session orchestration wired in Wave 2");
+            CoordinatorCommand::Ui(UiCommand::StartRecording) => {
+                start_recording_session(
+                    false,
+                    &paths,
+                    &current_settings,
+                    &mut active_recording,
+                    &mut active_capture,
+                    &preview_slot,
+                    &snapshot,
+                    &ui_ctx_slot,
+                )
+                .await;
+            }
+            CoordinatorCommand::Ui(UiCommand::RetrySoftwareRecording) => {
+                start_recording_session(
+                    true,
+                    &paths,
+                    &current_settings,
+                    &mut active_recording,
+                    &mut active_capture,
+                    &preview_slot,
+                    &snapshot,
+                    &ui_ctx_slot,
+                )
+                .await;
+            }
+            CoordinatorCommand::Ui(UiCommand::PauseRecording) => {
+                if let Some(session) = &active_recording {
+                    if let Err(err) = session.pause() {
+                        tracing::warn!(error = %err, "Failed to pause recording");
+                    } else {
+                        let status = session.status();
+                        apply_recording_status(&snapshot, &status);
+                        notify_ui(&ui_ctx_slot);
+                    }
+                }
+            }
+            CoordinatorCommand::Ui(UiCommand::ResumeRecording) => {
+                if let Some(session) = &active_recording {
+                    if let Err(err) = session.resume() {
+                        tracing::warn!(error = %err, "Failed to resume recording");
+                    } else {
+                        let status = session.status();
+                        apply_recording_status(&snapshot, &status);
+                        notify_ui(&ui_ctx_slot);
+                    }
+                }
+            }
+            CoordinatorCommand::Ui(UiCommand::StopRecording) => {
+                stop_recording_session(
+                    &mut active_recording,
+                    &mut active_capture,
+                    &current_settings,
+                    &snapshot,
+                    &ui_ctx_slot,
+                )
+                .await;
             }
             CoordinatorCommand::SaveSettings(new_settings) => {
                 current_settings = (*new_settings).clone();
@@ -521,9 +633,230 @@ async fn run_coordinator_loop(
         }
     }
 
+    stop_recording_session(
+        &mut active_recording,
+        &mut active_capture,
+        &current_settings,
+        &snapshot,
+        &ui_ctx_slot,
+    )
+    .await;
+
     if let Some(mut handle) = active_capture.take() {
         handle.stop();
     }
+}
+
+fn resolve_source_dimensions(source: &SelectedSource, metrics: &CaptureMetrics) -> (u32, u32) {
+    if metrics.source_width >= 2 && metrics.source_height >= 2 {
+        return (metrics.source_width, metrics.source_height);
+    }
+    match source {
+        SelectedSource::Window(win) => (
+            win.bounds.width.max(2) as u32,
+            win.bounds.height.max(2) as u32,
+        ),
+        SelectedSource::Display(disp) => (
+            disp.bounds.width.max(2) as u32,
+            disp.bounds.height.max(2) as u32,
+        ),
+    }
+}
+
+fn apply_recording_status(snapshot: &Arc<RwLock<AppSnapshot>>, status: &RecordingSessionStatus) {
+    if let Ok(mut guard) = snapshot.write() {
+        guard.recording_state = status.telemetry.state;
+        guard.recording_telemetry = status.telemetry.clone();
+        guard.recording_notice = status
+            .telemetry
+            .notice
+            .clone()
+            .or_else(|| status.telemetry.error.clone());
+        guard.recovery_file_path = status.recovery_file_path.clone();
+        guard.can_retry_software = status.can_retry_software;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_recording_session(
+    force_software: bool,
+    paths: &AppPaths,
+    current_settings: &AppSettings,
+    active_recording: &mut Option<RecordingSessionHandle>,
+    active_capture: &mut Option<CaptureManagerHandle>,
+    preview_slot: &Arc<PreviewSlot>,
+    snapshot: &Arc<RwLock<AppSnapshot>>,
+    ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
+) {
+    if active_recording.is_some() {
+        tracing::warn!("StartRecording ignored: recording session already active");
+        return;
+    }
+
+    let (selected_source, discovery, metrics) = match snapshot.read() {
+        Ok(guard) => (
+            guard.selected_source.clone(),
+            guard.discovery.clone(),
+            guard.capture_metrics.clone(),
+        ),
+        Err(_) => (None, None, CaptureMetrics::default()),
+    };
+
+    let Some(source) = selected_source else {
+        if let Ok(mut guard) = snapshot.write() {
+            guard.recording_state = RecordingState::Failed;
+            guard.recording_telemetry = RecordingTelemetry {
+                state: RecordingState::Failed,
+                error: Some("Select a capture source before starting recording.".to_string()),
+                ..RecordingTelemetry::default()
+            };
+            guard.recording_notice =
+                Some("Select a capture source before starting recording.".to_string());
+            guard.can_retry_software = false;
+        }
+        notify_ui(ui_ctx_slot);
+        return;
+    };
+
+    run_disk_validation(
+        &current_settings.recording.output_directory,
+        snapshot,
+        ui_ctx_slot,
+    );
+
+    let (source_width, source_height) = resolve_source_dimensions(&source, &metrics);
+    let hardware_encoding = if force_software {
+        "software".to_string()
+    } else {
+        current_settings.advanced.hardware_encoding.clone()
+    };
+
+    if let Ok(mut guard) = snapshot.write() {
+        guard.recording_state = RecordingState::Initializing;
+        guard.recording_notice = None;
+        guard.recovery_file_path = None;
+        guard.can_retry_software = false;
+    }
+    notify_ui(ui_ctx_slot);
+
+    let config = RecordingSessionConfig::new(
+        paths.ffmpeg_exe().to_path_buf(),
+        current_settings.recording.clone(),
+        hardware_encoding,
+        current_settings.advanced.frame_queue_limit,
+        discovery,
+        source_width,
+        source_height,
+    );
+
+    match RecordingSessionHandle::start(config).await {
+        Ok(session) => {
+            let slot = session.frame_slot();
+            if let Some(capture) = active_capture.as_ref() {
+                capture.set_recording_sink(Some(slot));
+            } else {
+                preview_slot.set_enabled(current_settings.advanced.preview_enabled);
+                *active_capture = Some(CaptureManagerHandle::start_with_recording_sink(
+                    source,
+                    current_settings.recording.cursor_visible,
+                    Arc::clone(preview_slot),
+                    Some(slot),
+                    Arc::clone(snapshot),
+                    Arc::clone(ui_ctx_slot),
+                ));
+            }
+            let status = session.status();
+            apply_recording_status(snapshot, &status);
+            *active_recording = Some(session);
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to start recording session");
+            if let Ok(mut guard) = snapshot.write() {
+                guard.recording_state = RecordingState::Failed;
+                guard.recording_telemetry = RecordingTelemetry {
+                    state: RecordingState::Failed,
+                    error: Some(err.clone()),
+                    ..RecordingTelemetry::default()
+                };
+                guard.recording_notice = Some(err);
+                guard.can_retry_software = !force_software;
+            }
+        }
+    }
+
+    notify_ui(ui_ctx_slot);
+}
+
+async fn poll_active_recording(
+    active_recording: &mut Option<RecordingSessionHandle>,
+    active_capture: &mut Option<CaptureManagerHandle>,
+    current_settings: &AppSettings,
+    snapshot: &Arc<RwLock<AppSnapshot>>,
+    ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
+) {
+    let Some(session) = active_recording.as_ref() else {
+        return;
+    };
+
+    let status = session.status();
+    let finished = session.is_finished();
+    apply_recording_status(snapshot, &status);
+
+    if finished {
+        if let Some(capture) = active_capture.as_ref() {
+            capture.set_recording_sink(None);
+        }
+        if let Some(mut done_session) = active_recording.take() {
+            let final_status = done_session.stop().await;
+            apply_recording_status(snapshot, &final_status);
+        }
+        if !current_settings.advanced.preview_enabled
+            && let Some(mut handle) = active_capture.take()
+        {
+            handle.stop();
+        }
+        run_disk_validation(
+            &current_settings.recording.output_directory,
+            snapshot,
+            ui_ctx_slot,
+        );
+    } else {
+        notify_ui(ui_ctx_slot);
+    }
+}
+
+async fn stop_recording_session(
+    active_recording: &mut Option<RecordingSessionHandle>,
+    active_capture: &mut Option<CaptureManagerHandle>,
+    current_settings: &AppSettings,
+    snapshot: &Arc<RwLock<AppSnapshot>>,
+    ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
+) {
+    if let Some(capture) = active_capture.as_ref() {
+        capture.set_recording_sink(None);
+    }
+
+    if let Some(mut session) = active_recording.take() {
+        if let Ok(mut guard) = snapshot.write() {
+            guard.recording_state = RecordingState::Stopping;
+        }
+        notify_ui(ui_ctx_slot);
+
+        let final_status = session.stop().await;
+        apply_recording_status(snapshot, &final_status);
+        run_disk_validation(
+            &current_settings.recording.output_directory,
+            snapshot,
+            ui_ctx_slot,
+        );
+    }
+
+    if !current_settings.advanced.preview_enabled
+        && let Some(mut handle) = active_capture.take()
+    {
+        handle.stop();
+    }
+    notify_ui(ui_ctx_slot);
 }
 
 fn run_disk_validation(
@@ -796,7 +1129,7 @@ mod tests {
 
     #[test]
     fn ui_action_translates_to_coordinator_command_over_bounded_channel() {
-        let (tx, mut rx) = mpsc::channel::<CoordinatorCommand>(8);
+        let (tx, mut rx) = mpsc::channel::<CoordinatorCommand>(16);
 
         let dir = PathBuf::from(r"C:\Recordings");
         let mut settings = AppSettings::default();
@@ -813,6 +1146,12 @@ mod tests {
             UiAction::SelectSource(selected.clone()),
             UiAction::SetPreviewEnabled(false),
             UiAction::RestoreMinimizedWindow(WindowId(777)),
+            UiAction::StartRecording,
+            UiAction::PauseRecording,
+            UiAction::ResumeRecording,
+            UiAction::StopRecording,
+            UiAction::RetrySoftwareRecording,
+            UiAction::DismissRecordingNotice,
         ];
 
         for action in actions {
@@ -848,6 +1187,30 @@ mod tests {
         assert_eq!(
             rx.try_recv().expect("recv 7"),
             CoordinatorCommand::Ui(UiCommand::RestoreMinimizedWindow(WindowId(777)))
+        );
+        assert_eq!(
+            rx.try_recv().expect("recv 8"),
+            CoordinatorCommand::Ui(UiCommand::StartRecording)
+        );
+        assert_eq!(
+            rx.try_recv().expect("recv 9"),
+            CoordinatorCommand::Ui(UiCommand::PauseRecording)
+        );
+        assert_eq!(
+            rx.try_recv().expect("recv 10"),
+            CoordinatorCommand::Ui(UiCommand::ResumeRecording)
+        );
+        assert_eq!(
+            rx.try_recv().expect("recv 11"),
+            CoordinatorCommand::Ui(UiCommand::StopRecording)
+        );
+        assert_eq!(
+            rx.try_recv().expect("recv 12"),
+            CoordinatorCommand::Ui(UiCommand::RetrySoftwareRecording)
+        );
+        assert_eq!(
+            rx.try_recv().expect("recv 13"),
+            CoordinatorCommand::Ui(UiCommand::DismissRecordingNotice)
         );
     }
 
