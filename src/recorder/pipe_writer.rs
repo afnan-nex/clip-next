@@ -12,6 +12,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::capture::backend::PipePixelFormat;
 use crate::utils::AudioOutputMode;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -254,16 +255,46 @@ impl NamedPipeVideoWriter {
         output_args: Vec<String>,
         cancel_token: CancellationToken,
     ) -> Result<Self, String> {
+        Self::start_with_audio_format_cancel(
+            ffmpeg_exe,
+            pipe_w,
+            pipe_h,
+            fps,
+            frame_queue_limit,
+            PipePixelFormat::Bgra,
+            audio_specs,
+            output_args,
+            cancel_token,
+        )
+        .await
+    }
+
+    /// Creates `\\.\pipe\ur_video_<pid>_<seq>` with the specified [`PipePixelFormat`] (`Bgra` or
+    /// `Nv12`) and any active audio pipes before spawning `ffmpeg.exe` (`D-01`, `D-02`, `T-08-03`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_with_audio_format_cancel(
+        ffmpeg_exe: &Path,
+        pipe_w: u32,
+        pipe_h: u32,
+        fps: u32,
+        frame_queue_limit: usize,
+        pixel_format: PipePixelFormat,
+        audio_specs: &[AudioPipeSpec],
+        output_args: Vec<String>,
+        cancel_token: CancellationToken,
+    ) -> Result<Self, String> {
         if cancel_token.is_cancelled() {
             return Err("Recording startup cancelled".to_owned());
         }
         let seq = NEXT_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
         let pipe_name = format!(r"\\.\pipe\ur_video_{}_{}", std::process::id(), seq);
 
-        let frame_bytes = (pipe_w as usize)
-            .saturating_mul(pipe_h as usize)
-            .saturating_mul(4);
-        let out_buffer = (frame_bytes.saturating_mul(4)).clamp(1024 * 1024, 16 * 1024 * 1024) as u32;
+        let frame_bytes = pixel_format.frame_byte_len(pipe_w, pipe_h).unwrap_or_else(|| {
+            (pipe_w as usize)
+                .saturating_mul(pipe_h as usize)
+                .saturating_mul(4)
+        });
+        let out_buffer = (frame_bytes.saturating_mul(2)).clamp(1024 * 1024, 16 * 1024 * 1024) as u32;
 
         let server = ServerOptions::new()
             .first_pipe_instance(true)
@@ -304,7 +335,7 @@ impl NamedPipeVideoWriter {
             "-f".to_owned(),
             "rawvideo".to_owned(),
             "-pix_fmt".to_owned(),
-            "bgra".to_owned(),
+            pixel_format.ffmpeg_pix_fmt().to_owned(),
             "-s".to_owned(),
             format!("{pipe_w}x{pipe_h}"),
             "-r".to_owned(),

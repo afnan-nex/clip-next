@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::capture::backend::PipePixelFormat;
 use crate::recorder::pacer::{ensure_even_dimension, validate_fps};
 use crate::recorder::state::QualityPreset;
 use crate::utils::{AudioOutputMode, DiscoveryReport, EncoderStatus};
@@ -324,11 +325,12 @@ pub fn build_ffmpeg_output_args(cfg: &RecordingEncodeConfig<'_>) -> Result<Vec<S
     Ok(args)
 }
 
-/// Build the full discrete FFmpeg recording argument list including raw BGRA named-pipe
-/// input, BT.709 color metadata, quality preset flags, and crash-safe muxer flags.
-pub fn build_ffmpeg_recording_args(
+/// Build the full discrete FFmpeg recording argument list including raw named-pipe
+/// input (`Bgra` or `Nv12`), BT.709 color metadata, quality preset flags, and crash-safe muxer flags.
+pub fn build_ffmpeg_recording_args_with_format(
     pipe_name: &str,
     cfg: &RecordingEncodeConfig<'_>,
+    pixel_format: PipePixelFormat,
 ) -> Result<Vec<String>, String> {
     let fps = validate_fps(cfg.fps);
     let pipe_w = ensure_even_dimension(cfg.pipe_w);
@@ -343,7 +345,7 @@ pub fn build_ffmpeg_recording_args(
         "-f".to_owned(),
         "rawvideo".to_owned(),
         "-pix_fmt".to_owned(),
-        "bgra".to_owned(),
+        pixel_format.ffmpeg_pix_fmt().to_owned(),
         "-s".to_owned(),
         format!("{pipe_w}x{pipe_h}"),
         "-r".to_owned(),
@@ -363,6 +365,15 @@ pub fn build_ffmpeg_recording_args(
     let output_args = build_ffmpeg_output_args(cfg)?;
     args.extend(output_args);
     Ok(args)
+}
+
+/// Build the full discrete FFmpeg recording argument list including raw BGRA named-pipe
+/// input, BT.709 color metadata, quality preset flags, and crash-safe muxer flags.
+pub fn build_ffmpeg_recording_args(
+    pipe_name: &str,
+    cfg: &RecordingEncodeConfig<'_>,
+) -> Result<Vec<String>, String> {
+    build_ffmpeg_recording_args_with_format(pipe_name, cfg, PipePixelFormat::Bgra)
 }
 
 fn append_quality_preset_args(
@@ -772,5 +783,43 @@ mod tests {
         let mp4_args = build_ffmpeg_output_args(&mp4_cfg).expect("MP4 forces AAC");
         assert!(mp4_args.windows(2).any(|w| w == ["-c:a", "aac"]));
         assert!(!mp4_args.contains(&"libopus".to_owned()));
+    }
+
+    #[test]
+    fn recording_args_respect_pipe_pixel_format() {
+        let out_mp4 = PathBuf::from("out.part.mp4");
+        let cfg = RecordingEncodeConfig {
+            encoder_id: "libx264",
+            container: ContainerFormat::Mp4,
+            codec: VideoCodec::H264,
+            quality_preset: QualityPreset::Balanced,
+            custom_crf: 23,
+            custom_bitrate_kbps: None,
+            fps: 60,
+            pipe_w: 1280,
+            pipe_h: 720,
+            out_w: 1280,
+            out_h: 720,
+            audio_mode: AudioOutputMode::None,
+            audio_codec: AudioCodec::Aac,
+            output_path: &out_mp4,
+        };
+
+        let nv12_args = build_ffmpeg_recording_args_with_format(
+            r"\\.\pipe\ur_video_test",
+            &cfg,
+            PipePixelFormat::Nv12,
+        )
+        .expect("nv12 args");
+        assert!(nv12_args.windows(2).any(|w| w == ["-pix_fmt", "nv12"]));
+        assert!(!nv12_args.contains(&"-vf".to_owned()));
+
+        let bgra_args = build_ffmpeg_recording_args_with_format(
+            r"\\.\pipe\ur_video_test",
+            &cfg,
+            PipePixelFormat::Bgra,
+        )
+        .expect("bgra args");
+        assert!(bgra_args.windows(2).any(|w| w == ["-pix_fmt", "bgra"]));
     }
 }

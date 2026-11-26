@@ -1,7 +1,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::capture::backend::RawCaptureFrame;
+use crate::capture::backend::{PipePixelFormat, RawCaptureFrame};
+use crate::capture::gpu_convert::bgra_to_nv12_bt709;
 
 /// Minimum supported constant frame rate.
 pub const MIN_FPS: u32 = 1;
@@ -107,6 +108,116 @@ pub fn normalize_bgra_frame<'a>(
     }
 
     scratch.as_slice()
+}
+
+/// Normalize a tightly packed NV12 frame to the locked even `target_w x target_h` pipe geometry.
+///
+/// Returns `frame.pixel_bytes()` directly when dimensions and format match, or center-crops /
+/// center-pads Y (`0x10`) and UV (`0x80`) planes into `scratch` with even alignment when source
+/// dimensions change mid-recording.
+pub fn normalize_nv12_frame<'a>(
+    frame: &'a RawCaptureFrame,
+    target_w: u32,
+    target_h: u32,
+    scratch: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    let tw = ensure_even_dimension(target_w) as usize;
+    let th = ensure_even_dimension(target_h) as usize;
+    let y_bytes = tw * th;
+    let uv_bytes = tw * (th / 2);
+    let target_bytes = y_bytes + uv_bytes;
+
+    if frame.pixel_format == PipePixelFormat::Nv12
+        && frame.width as usize == tw
+        && frame.height as usize == th
+        && frame.bgra.len() == target_bytes
+    {
+        return &frame.bgra;
+    }
+
+    scratch.clear();
+    scratch.resize(target_bytes, 0x10);
+    scratch[y_bytes..].fill(0x80);
+
+    let sw = frame.width as usize;
+    let sh = frame.height as usize;
+    if sw < 2 || sh < 2 || !sw.is_multiple_of(2) || !sh.is_multiple_of(2) {
+        return scratch.as_slice();
+    }
+    let src_y_bytes = sw * sh;
+    let src_total = src_y_bytes + sw * (sh / 2);
+    if frame.bgra.len() < src_total {
+        return scratch.as_slice();
+    }
+
+    let copy_w = sw.min(tw) & !1;
+    let copy_h = sh.min(th) & !1;
+    let src_x_off = (sw.saturating_sub(tw) / 2) & !1;
+    let src_y_off = (sh.saturating_sub(th) / 2) & !1;
+    let dst_x_off = (tw.saturating_sub(sw) / 2) & !1;
+    let dst_y_off = (th.saturating_sub(sh) / 2) & !1;
+
+    for row in 0..copy_h {
+        let src_start = (src_y_off + row) * sw + src_x_off;
+        let dst_start = (dst_y_off + row) * tw + dst_x_off;
+        scratch[dst_start..dst_start + copy_w]
+            .copy_from_slice(&frame.bgra[src_start..src_start + copy_w]);
+    }
+
+    let uv_rows = copy_h / 2;
+    let src_uv_y_off = src_y_off / 2;
+    let dst_uv_y_off = dst_y_off / 2;
+    for row in 0..uv_rows {
+        let src_start = src_y_bytes + (src_uv_y_off + row) * sw + src_x_off;
+        let dst_start = y_bytes + (dst_uv_y_off + row) * tw + dst_x_off;
+        scratch[dst_start..dst_start + copy_w]
+            .copy_from_slice(&frame.bgra[src_start..src_start + copy_w]);
+    }
+
+    scratch.as_slice()
+}
+
+/// Dispatch frame normalization according to `expected_format`, converting unexpected BGRA frames
+/// to BT.709 NV12 on CPU if an NV12 pipe is active (`D-02`).
+pub fn normalize_capture_frame<'a>(
+    frame: &'a RawCaptureFrame,
+    target_w: u32,
+    target_h: u32,
+    expected_format: PipePixelFormat,
+    scratch: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    match (expected_format, frame.pixel_format) {
+        (PipePixelFormat::Bgra, PipePixelFormat::Bgra) => {
+            normalize_bgra_frame(frame, target_w, target_h, scratch)
+        }
+        (PipePixelFormat::Nv12, PipePixelFormat::Nv12) => {
+            normalize_nv12_frame(frame, target_w, target_h, scratch)
+        }
+        (PipePixelFormat::Nv12, PipePixelFormat::Bgra) => {
+            let tw = ensure_even_dimension(target_w);
+            let th = ensure_even_dimension(target_h);
+            match bgra_to_nv12_bt709(&frame.bgra, frame.width, frame.height, tw, th) {
+                Ok(nv12) => {
+                    *scratch = nv12;
+                }
+                Err(_) => {
+                    let y_bytes = (tw as usize) * (th as usize);
+                    let total = y_bytes + (tw as usize) * ((th as usize) / 2);
+                    scratch.clear();
+                    scratch.resize(total, 0x10);
+                    scratch[y_bytes..].fill(0x80);
+                }
+            }
+            scratch.as_slice()
+        }
+        (PipePixelFormat::Bgra, PipePixelFormat::Nv12) => {
+            let tw = ensure_even_dimension(target_w) as usize;
+            let th = ensure_even_dimension(target_h) as usize;
+            scratch.clear();
+            scratch.resize(tw * th * 4, 0);
+            scratch.as_slice()
+        }
+    }
 }
 
 /// Capacity-1 non-blocking latest-frame slot between `CaptureManagerHandle` and `QpcCfrPacer`.
@@ -419,5 +530,41 @@ mod tests {
             pacer.time_until_next_tick(stall_now) > Duration::ZERO,
             "next_tick_hns must be strictly in the future after catch-up"
         );
+    }
+
+    #[test]
+    fn normalize_nv12_frame_handles_exact_and_resized_frames() {
+        let mut scratch = Vec::new();
+        let exact_nv12 = vec![0x42u8; 4 * 4 * 3 / 2];
+        let exact_frame =
+            RawCaptureFrame::new_nv12(4, 4, exact_nv12.clone(), 1_000, ActiveBackend::Wgc);
+        let out_exact = normalize_nv12_frame(&exact_frame, 4, 4, &mut scratch);
+        assert_eq!(out_exact, exact_nv12.as_slice());
+
+        // Center-pad 4x4 NV12 into 8x8 NV12: dst_x_off=2, dst_y_off=2
+        // Border Y=0x10, border UV=0x80, center Y=0x77, center UV=0x99
+        let mut small_nv12 = vec![0x77u8; 4 * 4];
+        small_nv12.extend(std::iter::repeat_n(0x99u8, 4 * 2));
+        let small_frame =
+            RawCaptureFrame::new_nv12(4, 4, small_nv12, 2_000, ActiveBackend::Wgc);
+        let out_padded = normalize_nv12_frame(&small_frame, 8, 8, &mut scratch);
+        assert_eq!(out_padded.len(), 8 * 8 * 3 / 2);
+        // Row 0 of Y is padded with 0x10
+        assert_eq!(&out_padded[0..8], &[0x10; 8]);
+        // Row 2 of Y has 0x10 border, 0x77 center (cols 2..6), 0x10 border
+        assert_eq!(&out_padded[16..24], &[0x10, 0x10, 0x77, 0x77, 0x77, 0x77, 0x10, 0x10]);
+        // UV plane starts at 64: row 0 is border 0x80, row 1 has 0x80 border + 0x99 center + 0x80 border
+        assert_eq!(&out_padded[64..72], &[0x80; 8]);
+        assert_eq!(&out_padded[72..80], &[0x80, 0x80, 0x99, 0x99, 0x99, 0x99, 0x80, 0x80]);
+    }
+
+    #[test]
+    fn normalize_capture_frame_converts_unexpected_bgra_on_nv12_pipe() {
+        let mut scratch = Vec::new();
+        let bgra = dummy_frame(4, 4, 0, 1_000);
+        let out = normalize_capture_frame(&bgra, 4, 4, PipePixelFormat::Nv12, &mut scratch);
+        assert_eq!(out.len(), 4 * 4 * 3 / 2);
+        assert!(out[..16].iter().all(|&y| y == 16));
+        assert!(out[16..].iter().all(|&uv| uv == 128));
     }
 }

@@ -17,12 +17,15 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::audio::pacer::QpcAudioPacer;
+use crate::capture::backend::PipePixelFormat;
+use crate::capture::gpu_convert::{GpuConvertTarget, probe_nv12_video_processor_support};
 use crate::storage::{RecordingSettings, validate_output_directory};
 use crate::utils::{AudioOutputMode, DiscoveryReport, QpcClock};
 
 pub use pacer::{
     MAX_FPS, MIN_FPS, QpcCfrPacer, RecordingFrameSlot, compute_target_dimensions,
-    ensure_even_dimension, normalize_bgra_frame, validate_fps,
+    ensure_even_dimension, normalize_bgra_frame, normalize_capture_frame, normalize_nv12_frame,
+    validate_fps,
 };
 pub use pipe_writer::{
     AudioPipeKind, AudioPipeSpec, BoundedPipeQueue, NamedPipeVideoWriter, PipeProgress,
@@ -30,8 +33,8 @@ pub use pipe_writer::{
 };
 pub use presets::{
     AudioCodec, ContainerFormat, RecordingEncodeConfig, VideoCodec, build_ffmpeg_output_args,
-    build_ffmpeg_recording_args, is_hardware_encoder, resolve_encoder_chain,
-    validate_container_codec,
+    build_ffmpeg_recording_args, build_ffmpeg_recording_args_with_format, is_hardware_encoder,
+    resolve_encoder_chain, validate_container_codec,
 };
 pub use recovery::{
     RecordingFilePaths, RecoveryOutcome, allocate_unique_recording_paths,
@@ -64,6 +67,8 @@ pub struct RecordingSessionConfig {
     pub system_audio_rx: Option<HeapCons<f32>>,
     /// Optional SPSC ring buffer consumer for microphone audio (falls back to silence if `None`).
     pub mic_audio_rx: Option<HeapCons<f32>>,
+    /// Prefer GPU D3D11 Video Processor BGRA->NV12 conversion when supported (`D-01`, `D-02`).
+    pub prefer_gpu_nv12: bool,
 }
 
 impl RecordingSessionConfig {
@@ -92,6 +97,7 @@ impl RecordingSessionConfig {
             audio_sample_rate: 48_000,
             system_audio_rx: None,
             mic_audio_rx: None,
+            prefer_gpu_nv12: true,
         }
     }
 }
@@ -118,8 +124,30 @@ pub struct RecordingSessionHandle {
     status: Arc<Mutex<RecordingSessionStatus>>,
     paused_flag: Arc<AtomicBool>,
     ffmpeg_pid: Arc<AtomicU32>,
+    pub active_pixel_format: PipePixelFormat,
+    pipe_w: u32,
+    pipe_h: u32,
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     session_task: Option<JoinHandle<()>>,
+}
+
+/// Resolves `(pipe_w, pipe_h, out_w, out_h, PipePixelFormat)` from source dimensions and GPU NV12
+/// capability (`D-01`, `D-02`). When NV12 is active, `pipe_w == out_w` and `pipe_h == out_h` so
+/// `presets.rs` skips redundant CPU `-vf scale=...`.
+pub fn resolve_pipe_geometry_and_format(
+    source_width: u32,
+    source_height: u32,
+    resolution_setting: &str,
+    use_gpu_nv12: bool,
+) -> (u32, u32, u32, u32, PipePixelFormat) {
+    let src_w = ensure_even_dimension(source_width);
+    let src_h = ensure_even_dimension(source_height);
+    let (out_w, out_h) = compute_target_dimensions(src_w, src_h, resolution_setting);
+    if use_gpu_nv12 {
+        (out_w, out_h, out_w, out_h, PipePixelFormat::Nv12)
+    } else {
+        (src_w, src_h, out_w, out_h, PipePixelFormat::Bgra)
+    }
 }
 
 impl RecordingSessionHandle {
@@ -151,10 +179,13 @@ impl RecordingSessionHandle {
         }
 
         let fps = validate_fps(config.settings.fps);
-        let pipe_w = ensure_even_dimension(config.source_width);
-        let pipe_h = ensure_even_dimension(config.source_height);
-        let (out_w, out_h) =
-            compute_target_dimensions(pipe_w, pipe_h, &config.settings.resolution);
+        let use_gpu_nv12 = config.prefer_gpu_nv12 && probe_nv12_video_processor_support();
+        let (pipe_w, pipe_h, out_w, out_h, active_pixel_format) = resolve_pipe_geometry_and_format(
+            config.source_width,
+            config.source_height,
+            &config.settings.resolution,
+            use_gpu_nv12,
+        );
         let quality_preset = QualityPreset::from_setting(&config.settings.quality_preset);
 
         let paths = allocate_unique_recording_paths(
@@ -212,12 +243,13 @@ impl RecordingSessionHandle {
             };
             let output_args = build_ffmpeg_output_args(&encode_cfg)?;
 
-            match NamedPipeVideoWriter::start_with_audio_cancel(
+            match NamedPipeVideoWriter::start_with_audio_format_cancel(
                 &config.ffmpeg_exe,
                 pipe_w,
                 pipe_h,
                 fps,
                 config.frame_queue_limit,
+                active_pixel_format,
                 &audio_specs,
                 output_args,
                 cancel_token.clone(),
@@ -304,6 +336,7 @@ impl RecordingSessionHandle {
             fps,
             pipe_w,
             pipe_h,
+            active_pixel_format,
             session_start_hns,
             Arc::clone(&frame_slot),
             Arc::clone(&pipe_queue_slot),
@@ -354,6 +387,7 @@ impl RecordingSessionHandle {
             pipe_h,
             out_w,
             out_h,
+            pixel_format: active_pixel_format,
             audio_mode,
             audio_codec,
             audio_specs,
@@ -387,9 +421,26 @@ impl RecordingSessionHandle {
             status,
             paused_flag,
             ffmpeg_pid,
+            active_pixel_format,
+            pipe_w,
+            pipe_h,
             cmd_tx,
             session_task: Some(session_task),
         })
+    }
+
+    /// Returns the active rawvideo pipe pixel format (`Nv12` or `Bgra`).
+    pub fn pipe_pixel_format(&self) -> PipePixelFormat {
+        self.active_pixel_format
+    }
+
+    /// Returns the GPU NV12 conversion target dimensions if NV12 pipe mode is active, or `None`
+    /// when the session fell back to BGRA.
+    pub fn gpu_convert_target(&self) -> Option<GpuConvertTarget> {
+        match self.active_pixel_format {
+            PipePixelFormat::Nv12 => Some(GpuConvertTarget::new(self.pipe_w, self.pipe_h)),
+            PipePixelFormat::Bgra => None,
+        }
     }
 
     /// Capacity-1 non-blocking frame slot for `CaptureManagerHandle` or test producers.
@@ -470,6 +521,7 @@ struct FallbackRuntimeContext {
     pipe_h: u32,
     out_w: u32,
     out_h: u32,
+    pixel_format: PipePixelFormat,
     audio_mode: AudioOutputMode,
     audio_codec: AudioCodec,
     audio_specs: Vec<AudioPipeSpec>,
@@ -482,6 +534,7 @@ fn spawn_pacer_thread(
     fps: u32,
     pipe_w: u32,
     pipe_h: u32,
+    pixel_format: PipePixelFormat,
     session_start_hns: u64,
     frame_slot: Arc<RecordingFrameSlot>,
     pipe_queue_slot: Arc<Mutex<BoundedPipeQueue>>,
@@ -511,7 +564,13 @@ fn spawn_pacer_thread(
                 if let Some((frame, repeat_count)) =
                     pacer.poll_tick_catchup(now_hns, &frame_slot, fps as u64)
                 {
-                    let normalized = normalize_bgra_frame(&frame, pipe_w, pipe_h, &mut scratch);
+                    let normalized = normalize_capture_frame(
+                        &frame,
+                        pipe_w,
+                        pipe_h,
+                        pixel_format,
+                        &mut scratch,
+                    );
                     if let Ok(queue_guard) = pipe_queue_slot.lock() {
                         for _ in 0..repeat_count {
                             queue_guard.push_drop_oldest(normalized.to_vec());
@@ -682,12 +741,13 @@ async fn run_session_loop(
                                 output_path: &paths.part_path,
                             };
                             if let Ok(output_args) = build_ffmpeg_output_args(&encode_cfg)
-                                && let Ok(new_writer) = NamedPipeVideoWriter::start_with_audio_cancel(
+                                && let Ok(new_writer) = NamedPipeVideoWriter::start_with_audio_format_cancel(
                                     &ffmpeg_exe,
                                     fallback_ctx.pipe_w,
                                     fallback_ctx.pipe_h,
                                     fallback_ctx.fps,
                                     fallback_ctx.frame_queue_limit,
+                                    fallback_ctx.pixel_format,
                                     &fallback_ctx.audio_specs,
                                     output_args,
                                     cancel_token.clone(),
@@ -849,5 +909,25 @@ async fn run_session_loop(
 fn transition_status_state(status: &Arc<Mutex<RecordingSessionStatus>>, next: RecordingState) {
     if let Ok(mut guard) = status.lock() {
         let _ = guard.telemetry.state.transition_to(next);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_nv12_sets_pipe_dimensions_to_output_and_falls_back_to_bgra() {
+        let (pipe_w, pipe_h, out_w, out_h, fmt) =
+            resolve_pipe_geometry_and_format(1920, 1080, "1280x720", true);
+        assert_eq!(fmt, PipePixelFormat::Nv12);
+        assert_eq!((pipe_w, pipe_h), (1280, 720));
+        assert_eq!((out_w, out_h), (1280, 720));
+
+        let (fb_pipe_w, fb_pipe_h, fb_out_w, fb_out_h, fb_fmt) =
+            resolve_pipe_geometry_and_format(1920, 1080, "1280x720", false);
+        assert_eq!(fb_fmt, PipePixelFormat::Bgra);
+        assert_eq!((fb_pipe_w, fb_pipe_h), (1920, 1080));
+        assert_eq!((fb_out_w, fb_out_h), (1280, 720));
     }
 }
