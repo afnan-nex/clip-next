@@ -54,13 +54,13 @@ Requirements for initial production-ready Windows x64 release. Each maps to road
 - [x] **CMP-03**: User can compress recordings asynchronously with progress and cancellation across 4 modes (`Target size` MB/GB, `Target quality`, `Reduce by percentage`, `Custom bitrate`) targeting MP4, MKV, or WebM (`VP9`/`AV1` + `Opus`), using true 2-pass (`-pass 1`/`-pass 2` with per-job temp passlogs) for software encoders and native multipass/lookahead flags for hardware encoders
 - [x] **CMP-04**: Compression verifies final output size, reports compression percentage/results, and never silently deletes or overwrites the original recording
 - [x] **HIS-01**: Application persists recording metadata independently (`history.json`, SQLite-ready store) including filename, date, duration, resolution, FPS, file size, audio config, format, and compression status
-- [ ] **HIS-02**: User can browse Recording History and perform Open file, Open containing folder, Play recording, Compress, Rename, and Delete (with confirmation) actions
+- [x] **HIS-02**: User can browse Recording History and perform Open file, Open containing folder, Play recording, Compress, Rename, and Delete (with confirmation) actions
 
 ### Native Desktop Interface
 
-- [ ] **UI-01**: Application provides all 7 clean rectangular navigation views (`Dashboard`, `Capture Sources`, `Audio Settings`, `Recording Settings`, `Compression`, `Recording History`, `Settings`) with resizable window and zero blocking logic inside UI render functions
-- [ ] **UI-02**: Dashboard and Recording screen show selected source, live preview, compatibility status, audio devices/meters, format/destination, Start/Pause/Stop controls, timer, current/dropped FPS, captured resolution, live file size, and available disk space
-- [ ] **UI-03**: Application supports Dark and Light themes, keyboard shortcuts, and native file/folder pickers without remote assets or CDNs
+- [x] **UI-01**: Application provides all 7 clean rectangular navigation views (`Dashboard`, `Capture Sources`, `Audio Settings`, `Recording Settings`, `Compression`, `Recording History`, `Settings`) with resizable window and zero blocking logic inside UI render functions
+- [x] **UI-02**: Dashboard and Recording screen show selected source, live preview, compatibility status, audio devices/meters, format/destination, Start/Pause/Stop controls, timer, current/dropped FPS, captured resolution, live file size, and available disk space
+- [x] **UI-03**: Application supports Dark and Light themes, keyboard shortcuts, and native file/folder pickers without remote assets or CDNs
 
 ## v2 Requirements
 
@@ -129,10 +129,10 @@ Which phases cover which requirements. Updated during roadmap creation.
 | CMP-03 | Phase 6 | Complete |
 | CMP-04 | Phase 6 | Complete |
 | HIS-01 | Phase 6 | Complete |
-| HIS-02 | Phase 7 | Pending |
-| UI-01 | Phase 7 | Pending |
-| UI-02 | Phase 7 | Pending |
-| UI-03 | Phase 7 | Pending |
+| HIS-02 | Phase 7 | Complete |
+| UI-01 | Phase 7 | Complete |
+| UI-02 | Phase 7 | Complete |
+| UI-03 | Phase 7 | Complete |
 
 **Coverage:**
 - v1 requirements: 34 total

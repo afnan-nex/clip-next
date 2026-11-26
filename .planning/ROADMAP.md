@@ -18,7 +18,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [x] **Phase 4: Video Recording Pipeline & Crash-Safe Muxing** - Wire capture into bounded queues, a QPC CFR pacer, overlapped video pipes, MP4/MKV presets with hardware fallback, and 9-state crash recovery. (completed 2026-11-25)
 - [x] **Phase 5: Independent WASAPI Audio & A/V Synchronization** - Add independent WASAPI loopback and microphone capture with meters, device-loss recovery, QPC silence synthesis, resampling, and all 5 audio modes. (completed 2026-11-25)
 - [x] **Phase 6: Target-Size Compression Engine & Recording History Metadata** - Implement FFprobe inspection, overhead-budgeted bitrate calculation, two-pass/multipass 4-mode compression into MP4/MKV/WebM, and persistent recording history metadata. (completed 2026-11-26)
-- [ ] **Phase 7: Complete Native UI, Shortcuts & User Workflows** - Deliver all 7 desktop views, Dark/Light themes, keyboard shortcuts, live recording telemetry, and full Recording History file actions.
+- [x] **Phase 7: Complete Native UI, Shortcuts & User Workflows** - Deliver all 7 desktop views, Dark/Light themes, keyboard shortcuts, live recording telemetry, and full Recording History file actions. (completed 2026-11-26)
 - [ ] **Phase 8: GPU Pipeline Optimization, Soak Verification & Standalone Packaging** - Add GPU-assisted BGRA-to-NV12 conversion, validate 30+ minute endurance soak reliability, and ship portable ZIP and installer builds with FFmpeg license notices.
 
 ## Phase Details
@@ -167,15 +167,15 @@ Plans:
   2. Dashboard and Recording views show selected source, live preview, compatibility status, audio devices/meters, output format/destination, Start/Pause/Stop controls, timer, live/dropped FPS, captured resolution, growing file size, and available disk space.
   3. User can browse Recording History and run Open file, Open containing folder, Play recording, Compress (pre-populating the Compression view), Rename, and Delete (with confirmation), handling moved or missing files cleanly.
   4. User can toggle Dark and Light themes, invoke keyboard shortcuts, and open native file/folder pickers with zero remote assets or CDNs.
-**Plans:** 3 plans
+**Plans:** 3/3 plans complete
 
 Plans:
 **Wave 1**
-- [ ] 07-01-PLAN.md — Safe Win32 shell/Explorer helpers, HistoryStore rename/remove/relink, and live .part file_size_bytes + resolution telemetry
-- [ ] 07-03-PLAN.md — Complete Recording History view, full Settings view, and live Dashboard/Recording telemetry
+- [x] 07-01-PLAN.md — Safe Win32 shell/Explorer helpers, HistoryStore rename/remove/relink, and live .part file_size_bytes + resolution telemetry
+- [x] 07-03-PLAN.md — Complete Recording History view, full Settings view, and live Dashboard/Recording telemetry
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 07-02-PLAN.md — Coordinator History/Shell/Logs handlers, AppSnapshot.history_entries, live disk-space refresh, and guarded keyboard shortcuts
+- [x] 07-02-PLAN.md — Coordinator History/Shell/Logs handlers, AppSnapshot.history_entries, live disk-space refresh, and guarded keyboard shortcuts
 
 **UI hint**: yes
 
@@ -203,5 +203,5 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8
 | 4. Video Recording Pipeline & Crash-Safe Muxing | 3/3 | Complete    | 2026-11-25 |
 | 5. Independent WASAPI Audio & A/V Synchronization | 4/4 | Complete    | 2026-11-25 |
 | 6. Target-Size Compression Engine & Recording History Metadata | 4/4 | Complete    | 2026-11-26 |
-| 7. Complete Native UI, Shortcuts & User Workflows | 0/3 | Not started | - |
+| 7. Complete Native UI, Shortcuts & User Workflows | 3/3 | Complete    | 2026-11-26 |
 | 8. GPU Pipeline Optimization, Soak Verification & Standalone Packaging | 0/TBD | Not started | - |

@@ -36,7 +36,7 @@
     {
       "number": "7",
       "name": "Complete Native UI, Shortcuts & User Workflows",
-      "status": "pending"
+      "status": "complete"
     },
     {
       "number": "8",
@@ -46,8 +46,8 @@
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step",
-    "reason": "Phase 7 of 8 · 75% · executing"
+    "label": "Advance to the next step (plan phase 8)",
+    "reason": "Phase 8 of 8 — needs a plan"
   },
-  "updated_at": "2026-11-25T21:37:22.744Z"
+  "updated_at": "2026-11-26T08:52:47.004Z"
 }
