@@ -300,13 +300,13 @@ fn run_display_capture_loop(
                             &mut staging_cache,
                         )
                     {
-                        let _ = frame_tx.try_send(RawCaptureFrame {
-                            width: desc.Width,
-                            height: desc.Height,
+                        let _ = frame_tx.try_send(RawCaptureFrame::new_bgra(
+                            desc.Width,
+                            desc.Height,
                             bgra,
-                            qpc_hns: clock.now_hns(),
-                            backend: ActiveBackend::Dxgi,
-                        });
+                            clock.now_hns(),
+                            ActiveBackend::Dxgi,
+                        ));
                     }
                 }
                 let _ = unsafe { active_dupl.ReleaseFrame() };
@@ -503,13 +503,13 @@ fn run_wgc_monitor_fallback(
                 content_size.Height as u32,
                 &mut staging_cache,
             ) {
-                let _ = frame_tx.try_send(RawCaptureFrame {
-                    width: content_size.Width as u32,
-                    height: content_size.Height as u32,
+                let _ = frame_tx.try_send(RawCaptureFrame::new_bgra(
+                    content_size.Width as u32,
+                    content_size.Height as u32,
                     bgra,
-                    qpc_hns: clock.now_hns(),
-                    backend: ActiveBackend::Wgc,
-                });
+                    clock.now_hns(),
+                    ActiveBackend::Wgc,
+                ));
             }
         }
     }

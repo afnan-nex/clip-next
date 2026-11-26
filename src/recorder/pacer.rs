@@ -314,13 +314,13 @@ mod tests {
     use crate::utils::ActiveBackend;
 
     fn dummy_frame(width: u32, height: u32, fill: u8, qpc_hns: u64) -> RawCaptureFrame {
-        RawCaptureFrame {
+        RawCaptureFrame::new_bgra(
             width,
             height,
-            bgra: vec![fill; (width * height * 4) as usize],
+            vec![fill; (width * height * 4) as usize],
             qpc_hns,
-            backend: ActiveBackend::Wgc,
-        }
+            ActiveBackend::Wgc,
+        )
     }
 
     #[test]

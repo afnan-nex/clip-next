@@ -3,6 +3,7 @@ pub mod compatibility;
 pub mod display_capture;
 pub mod enumeration;
 pub mod frame_monitor;
+pub mod gpu_convert;
 pub mod minimized_capture;
 pub mod preview;
 pub mod window_capture;
@@ -349,13 +350,13 @@ fn maybe_probe_minimized(
             if has_sink {
                 forward_frame_to_recording_sink(
                     recording_sink,
-                    RawCaptureFrame {
+                    RawCaptureFrame::new_bgra(
                         width,
                         height,
                         bgra,
-                        qpc_hns: probe_now_hns,
-                        backend: ActiveBackend::PrintWindow,
-                    },
+                        probe_now_hns,
+                        ActiveBackend::PrintWindow,
+                    ),
                 );
             }
             return preview_published;
@@ -393,13 +394,13 @@ mod tests {
         let slot = Arc::new(RecordingFrameSlot::new());
         *sink_holder.lock().expect("lock") = Some(Arc::clone(&slot));
 
-        let frame = RawCaptureFrame {
-            width: 4,
-            height: 4,
-            bgra: vec![0xAA; 64],
-            qpc_hns: 123_456,
-            backend: ActiveBackend::Wgc,
-        };
+        let frame = RawCaptureFrame::new_bgra(
+            4,
+            4,
+            vec![0xAA; 64],
+            123_456,
+            ActiveBackend::Wgc,
+        );
         forward_frame_to_recording_sink(&sink_holder, frame.clone());
         let popped = slot.take_latest().expect("frame should be forwarded");
         assert_eq!(popped, frame);

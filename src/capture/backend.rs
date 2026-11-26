@@ -4,14 +4,93 @@ use std::thread::JoinHandle;
 
 use crate::utils::ActiveBackend;
 
-/// Raw BGRA32 captured video frame paired with its monotonic QPC timestamp (100ns HNS).
+/// Rawvideo pixel format carried over the capture -> pacer -> FFmpeg named-pipe pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PipePixelFormat {
+    #[default]
+    Bgra,
+    Nv12,
+}
+
+impl PipePixelFormat {
+    /// Returns the FFmpeg `-pix_fmt` argument string for this pixel format.
+    pub fn ffmpeg_pix_fmt(self) -> &'static str {
+        match self {
+            Self::Bgra => "bgra",
+            Self::Nv12 => "nv12",
+        }
+    }
+
+    /// Returns the tightly packed byte length of a single frame at `(width, height)`,
+    /// or `None` on overflow or odd NV12 dimensions.
+    pub fn frame_byte_len(self, width: u32, height: u32) -> Option<usize> {
+        let w = usize::try_from(width).ok()?;
+        let h = usize::try_from(height).ok()?;
+        let pixels = w.checked_mul(h)?;
+        match self {
+            Self::Bgra => pixels.checked_mul(4),
+            Self::Nv12 => {
+                if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+                    return None;
+                }
+                pixels.checked_mul(3).map(|v| v / 2)
+            }
+        }
+    }
+}
+
+/// Raw captured video frame paired with its monotonic QPC timestamp (100ns HNS) and pixel format.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawCaptureFrame {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
+    pub pixel_format: PipePixelFormat,
     pub qpc_hns: u64,
     pub backend: ActiveBackend,
+}
+
+impl RawCaptureFrame {
+    /// Constructs a BGRA32 `RawCaptureFrame`.
+    pub fn new_bgra(
+        width: u32,
+        height: u32,
+        bgra: Vec<u8>,
+        qpc_hns: u64,
+        backend: ActiveBackend,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            bgra,
+            pixel_format: PipePixelFormat::Bgra,
+            qpc_hns,
+            backend,
+        }
+    }
+
+    /// Constructs a tightly packed NV12 `RawCaptureFrame`.
+    pub fn new_nv12(
+        width: u32,
+        height: u32,
+        nv12: Vec<u8>,
+        qpc_hns: u64,
+        backend: ActiveBackend,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            bgra: nv12,
+            pixel_format: PipePixelFormat::Nv12,
+            qpc_hns,
+            backend,
+        }
+    }
+
+    /// Returns the raw pixel byte slice regardless of pixel format.
+    pub fn pixel_bytes(&self) -> &[u8] {
+        &self.bgra
+    }
 }
 
 /// Trait implemented by native capture backends (WGC window, DXGI display, etc.).

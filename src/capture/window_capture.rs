@@ -321,13 +321,13 @@ fn run_wgc_window_loop(
                         d3d_context.Unmap(staging, 0);
                     }
                     if let Ok(bgra) = copy_res {
-                        let _ = frame_tx.try_send(RawCaptureFrame {
-                            width: w,
-                            height: h,
+                        let _ = frame_tx.try_send(RawCaptureFrame::new_bgra(
+                            w,
+                            h,
                             bgra,
-                            qpc_hns: clock.now_hns(),
-                            backend: ActiveBackend::Wgc,
-                        });
+                            clock.now_hns(),
+                            ActiveBackend::Wgc,
+                        ));
                     }
                 }
             }

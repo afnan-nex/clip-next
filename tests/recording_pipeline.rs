@@ -25,13 +25,7 @@ fn synthetic_bgra_frame(width: u32, height: u32, blue_seed: u8, qpc_hns: u64) ->
         px[2] = 210;
         px[3] = 255;
     }
-    RawCaptureFrame {
-        width,
-        height,
-        bgra,
-        qpc_hns,
-        backend: ActiveBackend::Wgc,
-    }
+    RawCaptureFrame::new_bgra(width, height, bgra, qpc_hns, ActiveBackend::Wgc)
 }
 
 fn ffprobe_json(ffprobe_exe: &std::path::Path, media_path: &std::path::Path) -> Value {
@@ -126,13 +120,13 @@ async fn bundled_ffmpeg_named_pipe_bgra_records_playable_mp4() {
                 px[2] = 200; // R
                 px[3] = 255; // A
             }
-            slot.push_latest(RawCaptureFrame {
-                width: src_w,
-                height: src_h,
+            slot.push_latest(RawCaptureFrame::new_bgra(
+                src_w,
+                src_h,
                 bgra,
-                qpc_hns: now_hns,
-                backend: ActiveBackend::Wgc,
-            });
+                now_hns,
+                ActiveBackend::Wgc,
+            ));
         }
 
         let paced = pacer
