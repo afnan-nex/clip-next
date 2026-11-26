@@ -391,6 +391,13 @@ pub struct CompressionSnapshot {
     pub output_disk_status: Option<DiskCheckStatus>,
 }
 
+/// History entry paired with off-UI-thread `file_exists` status (`HIS-02`, `D-04`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryEntryStatus {
+    pub entry: crate::storage::HistoryEntry,
+    pub file_exists: bool,
+}
+
 /// Immutable state snapshot published from background coordinator to the UI thread.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSnapshot {
@@ -425,6 +432,7 @@ pub struct AppSnapshot {
     pub mic_devices: Vec<AudioDeviceInfo>,
     pub audio_telemetry: AudioTelemetrySnapshot,
     pub compression: CompressionSnapshot,
+    pub history_entries: Vec<HistoryEntryStatus>,
 }
 
 /// Commands dispatched from the UI thread to the background coordinator.
@@ -448,6 +456,14 @@ pub enum UiCommand {
     StartCompression(CompressionRequest),
     CancelCompression,
     ClearCompressionResult,
+    RefreshHistory,
+    OpenHistoryFile(PathBuf),
+    OpenHistoryFolder(PathBuf),
+    PlayHistoryFile(PathBuf),
+    RenameHistoryEntry { id: String, new_name: String },
+    DeleteHistoryEntry { id: String, delete_file: bool },
+    RelinkHistoryEntry { id: String, new_path: PathBuf },
+    OpenLogsFolder,
     Shutdown,
 }
 

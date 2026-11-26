@@ -22,7 +22,9 @@ use crate::storage::{
     self, AppPaths, AppSettings, DEFAULT_MIN_FREE_BYTES, HistoryCompressionState, HistoryEntry,
     HistoryStore, JsonHistoryStore,
 };
-use crate::ui::{self, CompressionUiState, PreviewPresenter, SourcesUiState, UiAction};
+use crate::ui::{
+    self, CompressionUiState, HistoryUiState, PreviewPresenter, SourcesUiState, UiAction,
+};
 use crate::utils::{
     AppSnapshot, CaptureMetrics, CaptureStatus, ComMtaGuard, CompressionJobState, EncoderStatus,
     NavView, RecordingState, RecordingTelemetry, SelectedSource, UiCommand,
@@ -45,6 +47,7 @@ pub struct UniversalRecorderApp {
     settings: AppSettings,
     sources_ui: SourcesUiState,
     compression_ui: CompressionUiState,
+    history_ui: HistoryUiState,
     last_source_refresh: Instant,
     pending_save: Option<Box<AppSettings>>,
     cancel_token: CancellationToken,
@@ -86,6 +89,7 @@ impl UniversalRecorderApp {
             mic_devices: Vec::new(),
             audio_telemetry: crate::utils::AudioTelemetrySnapshot::default(),
             compression: crate::utils::CompressionSnapshot::default(),
+            history_entries: Vec::new(),
         }
     }
 
@@ -161,6 +165,7 @@ impl UniversalRecorderApp {
             settings,
             sources_ui: SourcesUiState::default(),
             compression_ui: CompressionUiState::default(),
+            history_ui: HistoryUiState::default(),
             last_source_refresh: Instant::now(),
             pending_save: None,
             cancel_token,
@@ -211,7 +216,36 @@ impl UniversalRecorderApp {
             UiAction::ClearCompressionResult => {
                 Some(CoordinatorCommand::Ui(UiCommand::ClearCompressionResult))
             }
-            UiAction::SelectView(_) => None,
+            UiAction::RefreshHistory => Some(CoordinatorCommand::Ui(UiCommand::RefreshHistory)),
+            UiAction::OpenHistoryFile(path) => {
+                Some(CoordinatorCommand::Ui(UiCommand::OpenHistoryFile(path)))
+            }
+            UiAction::OpenHistoryFolder(path) => {
+                Some(CoordinatorCommand::Ui(UiCommand::OpenHistoryFolder(path)))
+            }
+            UiAction::PlayHistoryFile(path) => {
+                Some(CoordinatorCommand::Ui(UiCommand::PlayHistoryFile(path)))
+            }
+            UiAction::RenameHistoryEntry { id, new_name } => {
+                Some(CoordinatorCommand::Ui(UiCommand::RenameHistoryEntry {
+                    id,
+                    new_name,
+                }))
+            }
+            UiAction::DeleteHistoryEntry { id, delete_file } => {
+                Some(CoordinatorCommand::Ui(UiCommand::DeleteHistoryEntry {
+                    id,
+                    delete_file,
+                }))
+            }
+            UiAction::RelinkHistoryEntry { id, new_path } => {
+                Some(CoordinatorCommand::Ui(UiCommand::RelinkHistoryEntry {
+                    id,
+                    new_path,
+                }))
+            }
+            UiAction::OpenLogsFolder => Some(CoordinatorCommand::Ui(UiCommand::OpenLogsFolder)),
+            UiAction::SelectView(_) | UiAction::CompressHistoryEntry(_) => None,
         }
     }
 
@@ -317,6 +351,15 @@ impl UniversalRecorderApp {
                     // Coalesce rapid settings edits so the latest value is never lost.
                     self.pending_save = Some(settings);
                 }
+                UiAction::RefreshHistory
+                | UiAction::OpenHistoryFile(_)
+                | UiAction::OpenHistoryFolder(_)
+                | UiAction::PlayHistoryFile(_)
+                | UiAction::CompressHistoryEntry(_)
+                | UiAction::RenameHistoryEntry { .. }
+                | UiAction::DeleteHistoryEntry { .. }
+                | UiAction::RelinkHistoryEntry { .. }
+                | UiAction::OpenLogsFolder => {}
             }
         }
 
@@ -373,6 +416,7 @@ impl eframe::App for UniversalRecorderApp {
             &mut self.settings,
             &mut self.sources_ui,
             &mut self.compression_ui,
+            &mut self.history_ui,
             &self.preview_presenter,
         ));
 
@@ -779,6 +823,14 @@ async fn run_coordinator_loop(
                 )
                 .await;
             }
+            CoordinatorCommand::Ui(UiCommand::RefreshHistory)
+            | CoordinatorCommand::Ui(UiCommand::OpenHistoryFile(_))
+            | CoordinatorCommand::Ui(UiCommand::OpenHistoryFolder(_))
+            | CoordinatorCommand::Ui(UiCommand::PlayHistoryFile(_))
+            | CoordinatorCommand::Ui(UiCommand::RenameHistoryEntry { .. })
+            | CoordinatorCommand::Ui(UiCommand::DeleteHistoryEntry { .. })
+            | CoordinatorCommand::Ui(UiCommand::RelinkHistoryEntry { .. })
+            | CoordinatorCommand::Ui(UiCommand::OpenLogsFolder) => {}
             CoordinatorCommand::SaveSettings(mut new_settings) => {
                 new_settings.audio.clamp_validated();
                 current_settings = (*new_settings).clone();

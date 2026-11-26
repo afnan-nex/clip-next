@@ -45,6 +45,54 @@ pub enum UiAction {
     StartCompression(CompressionRequest),
     CancelCompression,
     ClearCompressionResult,
+    RefreshHistory,
+    OpenHistoryFile(PathBuf),
+    OpenHistoryFolder(PathBuf),
+    PlayHistoryFile(PathBuf),
+    CompressHistoryEntry(PathBuf),
+    RenameHistoryEntry { id: String, new_name: String },
+    DeleteHistoryEntry { id: String, delete_file: bool },
+    RelinkHistoryEntry { id: String, new_path: PathBuf },
+    OpenLogsFolder,
+}
+
+/// Filter options for the Recording History table (`HIS-02`, `D-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HistoryFilter {
+    #[default]
+    All,
+    Compressed,
+    NotCompressed,
+    Missing,
+}
+
+impl HistoryFilter {
+    pub const ALL: [HistoryFilter; 4] = [
+        HistoryFilter::All,
+        HistoryFilter::Compressed,
+        HistoryFilter::NotCompressed,
+        HistoryFilter::Missing,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HistoryFilter::All => "All",
+            HistoryFilter::Compressed => "Compressed",
+            HistoryFilter::NotCompressed => "Not Compressed",
+            HistoryFilter::Missing => "Missing",
+        }
+    }
+}
+
+/// Persistent UI-thread state for Recording History filtering and modals (`HIS-02`, `D-03`, `D-04`).
+#[derive(Debug, Clone, Default)]
+pub struct HistoryUiState {
+    pub search_query: String,
+    pub filter: HistoryFilter,
+    /// `(entry_id, draft_filename)` when the Rename modal is open.
+    pub rename_target: Option<(String, String)>,
+    /// `(entry_id, filename, file_exists)` when the Delete confirmation modal is open.
+    pub delete_target: Option<(String, String, bool)>,
 }
 
 /// UI-selected compression mode (`CMP-03`, D-06).
@@ -722,6 +770,7 @@ pub fn render_active_view(
     settings: &mut AppSettings,
     sources_ui: &mut SourcesUiState,
     compression_ui: &mut CompressionUiState,
+    history_ui: &mut HistoryUiState,
     preview_presenter: &PreviewPresenter,
 ) -> Vec<UiAction> {
     let mut actions = Vec::new();
@@ -746,6 +795,7 @@ pub fn render_active_view(
             actions.extend(compression::render(ui, snapshot, settings, compression_ui));
         }
         NavView::RecordingHistory => {
+            let _ = history_ui;
             actions.extend(history::render(ui, snapshot));
         }
     });
