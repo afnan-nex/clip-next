@@ -300,12 +300,17 @@ impl HistoryStore for JsonHistoryStore {
             return Ok(None);
         };
 
+        let target_path = entries[idx].file_path.clone();
+        if delete_file {
+            match fs::remove_file(&target_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+
         let removed = entries.remove(idx);
         save_history_atomic(&self.path, &entries)?;
-
-        if delete_file && removed.file_path.exists() {
-            fs::remove_file(&removed.file_path)?;
-        }
 
         Ok(Some(removed))
     }
