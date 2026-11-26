@@ -1,5 +1,6 @@
 # Build artifacts
 /target/
+/dist/
 *.pdb
 
 # Staged FFmpeg/FFprobe binaries (licenses/ remains tracked for GPL compliance)
