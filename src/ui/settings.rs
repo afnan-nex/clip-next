@@ -99,6 +99,18 @@ pub fn render(
                 if response.changed() {
                     settings.recording.output_directory = PathBuf::from(&dir_text);
                 }
+                let enter_pressed =
+                    response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let apply_clicked = ui.button("Apply").clicked();
+                if apply_clicked
+                    || ((response.lost_focus() || enter_pressed)
+                        && settings.recording.output_directory != snapshot.recordings_dir)
+                {
+                    actions.push(UiAction::SaveSettings(Box::new(settings.clone())));
+                    actions.push(UiAction::ValidateOutputDir(
+                        settings.recording.output_directory.clone(),
+                    ));
+                }
 
                 // rfd::FileDialog MUST run on the COM STA UI thread (never on the MTA worker).
                 if ui.button("Browse...").clicked()
