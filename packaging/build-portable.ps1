@@ -9,13 +9,14 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $RepoRoot
 
 try {
-    $CargoExe = "C:\Users\Admin\.cargo\bin\cargo.exe"
-    if (-not (Test-Path $CargoExe)) {
-        $CargoCmd = Get-Command cargo -ErrorAction SilentlyContinue
-        if ($null -eq $CargoCmd) {
-            throw "cargo executable not found at $CargoExe or on PATH."
-        }
+    $CargoCmd = Get-Command cargo -ErrorAction SilentlyContinue
+    if ($null -ne $CargoCmd) {
         $CargoExe = $CargoCmd.Source
+    } else {
+        $CargoExe = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
+        if (-not (Test-Path $CargoExe)) {
+            throw "cargo executable not found on PATH or at $CargoExe."
+        }
     }
 
     if (-not $SkipBuild) {
