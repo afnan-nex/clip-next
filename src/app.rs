@@ -27,7 +27,8 @@ use crate::ui::{
 };
 use crate::utils::{
     AppSnapshot, CaptureMetrics, CaptureStatus, ComMtaGuard, CompressionJobState, EncoderStatus,
-    NavView, RecordingState, RecordingTelemetry, SelectedSource, UiCommand,
+    HistoryEntryStatus, NavView, RecordingState, RecordingTelemetry, SelectedSource, ThemeMode,
+    UiCommand,
 };
 
 /// Internal coordinator commands sent from the STA UI thread to the MTA Tokio worker.
@@ -351,15 +352,35 @@ impl UniversalRecorderApp {
                     // Coalesce rapid settings edits so the latest value is never lost.
                     self.pending_save = Some(settings);
                 }
+                UiAction::CompressHistoryEntry(path) => {
+                    self.current_view = NavView::Compression;
+                    self.compression_ui.output_dir_override = None;
+                    if let Err(err) = self
+                        .cmd_tx
+                        .try_send(CoordinatorCommand::Ui(UiCommand::InspectMedia(path)))
+                    {
+                        tracing::warn!(
+                            error = %err,
+                            "Coordinator command channel full or disconnected; dropping CompressHistoryEntry InspectMedia"
+                        );
+                    }
+                }
                 UiAction::RefreshHistory
                 | UiAction::OpenHistoryFile(_)
                 | UiAction::OpenHistoryFolder(_)
                 | UiAction::PlayHistoryFile(_)
-                | UiAction::CompressHistoryEntry(_)
                 | UiAction::RenameHistoryEntry { .. }
                 | UiAction::DeleteHistoryEntry { .. }
                 | UiAction::RelinkHistoryEntry { .. }
-                | UiAction::OpenLogsFolder => {}
+                | UiAction::OpenLogsFolder => {
+                    if let Some(cmd) = Self::translate_action(action)
+                        && self.cmd_tx.try_send(cmd).is_err()
+                    {
+                        tracing::warn!(
+                            "Coordinator command channel full or disconnected; dropping history/shell action"
+                        );
+                    }
+                }
             }
         }
 
@@ -399,6 +420,142 @@ impl UniversalRecorderApp {
     }
 }
 
+/// Pure keyboard input snapshot for unit-testable shortcut dispatch (`UI-03`, `D-01`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ShortcutInput {
+    pub wants_keyboard_input: bool,
+    pub escape_pressed: bool,
+    pub f9_pressed: bool,
+    pub f10_pressed: bool,
+    pub ctrl_t_pressed: bool,
+    pub ctrl_digit: Option<u8>,
+}
+
+/// Pure result of evaluating keyboard shortcuts against current app state.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct ShortcutOutcome {
+    pub actions: Vec<UiAction>,
+    pub toggled_theme: Option<ThemeMode>,
+}
+
+/// Map `ShortcutInput` to `UiAction`s and theme changes while respecting `wants_keyboard_input` (`T-07-04`).
+pub(crate) fn dispatch_shortcut_intent(
+    input: ShortcutInput,
+    snapshot: &AppSnapshot,
+    history_ui: &mut HistoryUiState,
+    current_theme: ThemeMode,
+) -> ShortcutOutcome {
+    let mut outcome = ShortcutOutcome::default();
+
+    // `Esc` always dismisses open modals or notices even when a modal TextEdit has focus.
+    if input.escape_pressed {
+        if history_ui.rename_target.is_some() {
+            history_ui.rename_target = None;
+        } else if history_ui.delete_target.is_some() {
+            history_ui.delete_target = None;
+        } else if snapshot.recording_notice.is_some() {
+            outcome.actions.push(UiAction::DismissRecordingNotice);
+        }
+    }
+
+    if input.wants_keyboard_input {
+        return outcome;
+    }
+
+    if input.f9_pressed {
+        if matches!(
+            snapshot.recording_state,
+            RecordingState::Recording | RecordingState::Paused
+        ) {
+            outcome.actions.push(UiAction::StopRecording);
+        } else if ui::can_start_recording(snapshot) {
+            outcome.actions.push(UiAction::StartRecording);
+        }
+    }
+
+    if input.f10_pressed {
+        match snapshot.recording_state {
+            RecordingState::Recording => outcome.actions.push(UiAction::PauseRecording),
+            RecordingState::Paused => outcome.actions.push(UiAction::ResumeRecording),
+            _ => {}
+        }
+    }
+
+    if let Some(digit) = input.ctrl_digit
+        && (1..=7).contains(&digit)
+        && let Some(&view) = NavView::ALL.get((digit - 1) as usize)
+    {
+        outcome.actions.push(UiAction::SelectView(view));
+    }
+
+    if input.ctrl_t_pressed {
+        let next_theme = match current_theme {
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+        };
+        outcome.toggled_theme = Some(next_theme);
+    }
+
+    outcome
+}
+
+fn read_shortcut_input(ctx: &egui::Context) -> ShortcutInput {
+    let wants_keyboard_input = ctx.egui_wants_keyboard_input();
+    ctx.input(|i| {
+        let ctrl_digit = if i.modifiers.command {
+            if i.key_pressed(egui::Key::Num1) {
+                Some(1)
+            } else if i.key_pressed(egui::Key::Num2) {
+                Some(2)
+            } else if i.key_pressed(egui::Key::Num3) {
+                Some(3)
+            } else if i.key_pressed(egui::Key::Num4) {
+                Some(4)
+            } else if i.key_pressed(egui::Key::Num5) {
+                Some(5)
+            } else if i.key_pressed(egui::Key::Num6) {
+                Some(6)
+            } else if i.key_pressed(egui::Key::Num7) {
+                Some(7)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        ShortcutInput {
+            wants_keyboard_input,
+            escape_pressed: i.key_pressed(egui::Key::Escape),
+            f9_pressed: i.key_pressed(egui::Key::F9),
+            f10_pressed: i.key_pressed(egui::Key::F10),
+            ctrl_t_pressed: i.modifiers.command && i.key_pressed(egui::Key::T),
+            ctrl_digit,
+        }
+    })
+}
+
+fn handle_keyboard_shortcuts(
+    ctx: &egui::Context,
+    snapshot: &AppSnapshot,
+    settings: &mut AppSettings,
+    history_ui: &mut HistoryUiState,
+) -> Vec<UiAction> {
+    let input = read_shortcut_input(ctx);
+    let mut outcome =
+        dispatch_shortcut_intent(input, snapshot, history_ui, settings.general.theme);
+
+    if let Some(next_theme) = outcome.toggled_theme {
+        settings.general.theme = next_theme;
+        ui::apply_theme(ctx, next_theme);
+        outcome
+            .actions
+            .push(UiAction::SaveSettings(Box::new(settings.clone())));
+    }
+
+    outcome.actions
+}
+
 impl eframe::App for UniversalRecorderApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -407,7 +564,13 @@ impl eframe::App for UniversalRecorderApp {
 
         let snapshot = self.snapshot_clone();
 
-        let mut actions = ui::render_sidebar(ui, &mut self.current_view);
+        let mut actions = handle_keyboard_shortcuts(
+            &ctx,
+            &snapshot,
+            &mut self.settings,
+            &mut self.history_ui,
+        );
+        actions.extend(ui::render_sidebar(ui, &mut self.current_view));
         actions.extend(ui::render_active_view(
             ui,
             &ctx,
@@ -477,6 +640,7 @@ async fn run_coordinator_loop(
     compression_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut audio_telemetry_tick = tokio::time::interval(Duration::from_millis(16));
     audio_telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut disk_refresh_ticks: u8 = 0;
 
     let hotplug_notify = Arc::new(Notify::new());
     let hotplug_tx = Arc::clone(&hotplug_notify);
@@ -490,12 +654,13 @@ async fn run_coordinator_loop(
         }
     };
 
-    // 1. Startup output directory validation
+    // 1. Startup output directory validation & history snapshot hydration
     run_disk_validation(
         &current_settings.recording.output_directory,
         &snapshot,
         &ui_ctx_slot,
     );
+    refresh_history_snapshot(&history_store, &snapshot, &ui_ctx_slot).await;
 
     // 1b. Startup audio endpoint enumeration & initial telemetry
     refresh_audio_devices(&snapshot, &ui_ctx_slot).await;
@@ -536,6 +701,7 @@ async fn run_coordinator_loop(
                     &mut audio_manager,
                     &current_settings,
                     &history_store,
+                    &mut disk_refresh_ticks,
                     &snapshot,
                     &ui_ctx_slot,
                 ).await;
@@ -823,14 +989,128 @@ async fn run_coordinator_loop(
                 )
                 .await;
             }
-            CoordinatorCommand::Ui(UiCommand::RefreshHistory)
-            | CoordinatorCommand::Ui(UiCommand::OpenHistoryFile(_))
-            | CoordinatorCommand::Ui(UiCommand::OpenHistoryFolder(_))
-            | CoordinatorCommand::Ui(UiCommand::PlayHistoryFile(_))
-            | CoordinatorCommand::Ui(UiCommand::RenameHistoryEntry { .. })
-            | CoordinatorCommand::Ui(UiCommand::DeleteHistoryEntry { .. })
-            | CoordinatorCommand::Ui(UiCommand::RelinkHistoryEntry { .. })
-            | CoordinatorCommand::Ui(UiCommand::OpenLogsFolder) => {}
+            CoordinatorCommand::Ui(UiCommand::RefreshHistory) => {
+                refresh_history_snapshot(&history_store, &snapshot, &ui_ctx_slot).await;
+            }
+            CoordinatorCommand::Ui(UiCommand::OpenHistoryFile(path))
+            | CoordinatorCommand::Ui(UiCommand::PlayHistoryFile(path)) => {
+                let res = tokio::task::spawn_blocking(move || storage::shell_open_path(&path))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Shell open task panicked: {e}")));
+                if let Err(err) = res {
+                    tracing::warn!(error = %err, "Failed to open history file");
+                    if let Ok(mut guard) = snapshot.write() {
+                        guard.status_banner = Some(err);
+                    }
+                    notify_ui(&ui_ctx_slot);
+                }
+            }
+            CoordinatorCommand::Ui(UiCommand::OpenHistoryFolder(path)) => {
+                let res =
+                    tokio::task::spawn_blocking(move || storage::shell_reveal_in_explorer(&path))
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Explorer reveal task panicked: {e}")));
+                if let Err(err) = res {
+                    tracing::warn!(error = %err, "Failed to reveal history file in Explorer");
+                    if let Ok(mut guard) = snapshot.write() {
+                        guard.status_banner = Some(err);
+                    }
+                    notify_ui(&ui_ctx_slot);
+                }
+            }
+            CoordinatorCommand::Ui(UiCommand::OpenLogsFolder) => {
+                let logs_dir = paths.logs_dir().to_path_buf();
+                let res = tokio::task::spawn_blocking(move || storage::shell_open_path(&logs_dir))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Open logs folder task panicked: {e}")));
+                if let Err(err) = res {
+                    tracing::warn!(error = %err, "Failed to open logs folder");
+                    if let Ok(mut guard) = snapshot.write() {
+                        guard.status_banner = Some(err);
+                    }
+                    notify_ui(&ui_ctx_slot);
+                }
+            }
+            CoordinatorCommand::Ui(UiCommand::RenameHistoryEntry { id, new_name }) => {
+                let store = Arc::clone(&history_store);
+                let res = tokio::task::spawn_blocking(move || {
+                    store.rename_entry(&id, &new_name).map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Rename task panicked: {e}")));
+                match res {
+                    Ok(updated) => {
+                        if let Ok(mut guard) = snapshot.write() {
+                            guard.status_banner =
+                                Some(format!("Renamed recording to '{}'.", updated.filename));
+                        }
+                        refresh_history_snapshot(&history_store, &snapshot, &ui_ctx_slot).await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Failed to rename history entry");
+                        if let Ok(mut guard) = snapshot.write() {
+                            guard.status_banner = Some(format!("Rename failed: {err}"));
+                        }
+                        notify_ui(&ui_ctx_slot);
+                    }
+                }
+            }
+            CoordinatorCommand::Ui(UiCommand::DeleteHistoryEntry { id, delete_file }) => {
+                let store = Arc::clone(&history_store);
+                let res = tokio::task::spawn_blocking(move || {
+                    store.remove_entry(&id, delete_file).map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Delete task panicked: {e}")));
+                match res {
+                    Ok(removed) => {
+                        if let Some(entry) = removed
+                            && let Ok(mut guard) = snapshot.write()
+                        {
+                            guard.status_banner = Some(if delete_file {
+                                format!(
+                                    "Deleted '{}' and removed history entry.",
+                                    entry.filename
+                                )
+                            } else {
+                                format!("Removed '{}' from history.", entry.filename)
+                            });
+                        }
+                        refresh_history_snapshot(&history_store, &snapshot, &ui_ctx_slot).await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Failed to delete history entry");
+                        if let Ok(mut guard) = snapshot.write() {
+                            guard.status_banner = Some(format!("Delete failed: {err}"));
+                        }
+                        notify_ui(&ui_ctx_slot);
+                    }
+                }
+            }
+            CoordinatorCommand::Ui(UiCommand::RelinkHistoryEntry { id, new_path }) => {
+                let store = Arc::clone(&history_store);
+                let res = tokio::task::spawn_blocking(move || {
+                    store.relink_path(&id, new_path).map_err(|e| e.to_string())
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Relink task panicked: {e}")));
+                match res {
+                    Ok(updated) => {
+                        if let Ok(mut guard) = snapshot.write() {
+                            guard.status_banner =
+                                Some(format!("Located recording '{}'.", updated.filename));
+                        }
+                        refresh_history_snapshot(&history_store, &snapshot, &ui_ctx_slot).await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Failed to relink history entry");
+                        if let Ok(mut guard) = snapshot.write() {
+                            guard.status_banner = Some(format!("Locate failed: {err}"));
+                        }
+                        notify_ui(&ui_ctx_slot);
+                    }
+                }
+            }
             CoordinatorCommand::SaveSettings(mut new_settings) => {
                 new_settings.audio.clamp_validated();
                 current_settings = (*new_settings).clone();
@@ -1069,12 +1349,14 @@ async fn start_recording_session(
     notify_ui(ui_ctx_slot);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn poll_active_recording(
     active_recording: &mut Option<RecordingSessionHandle>,
     active_capture: &mut Option<CaptureManagerHandle>,
     audio_manager: &mut AudioCaptureManager,
     current_settings: &AppSettings,
     history_store: &Arc<dyn HistoryStore>,
+    disk_refresh_ticks: &mut u8,
     snapshot: &Arc<RwLock<AppSnapshot>>,
     ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
 ) {
@@ -1087,6 +1369,7 @@ async fn poll_active_recording(
     apply_recording_status(snapshot, &status);
 
     if finished {
+        *disk_refresh_ticks = 0;
         if let Some(capture) = active_capture.as_ref() {
             capture.set_recording_sink(None);
         }
@@ -1100,6 +1383,7 @@ async fn poll_active_recording(
                 snapshot,
             )
             .await;
+            refresh_history_snapshot(history_store, snapshot, ui_ctx_slot).await;
         }
         audio_manager.detach_recording_streams();
         audio_manager.apply_settings(&current_settings.audio);
@@ -1114,7 +1398,17 @@ async fn poll_active_recording(
             ui_ctx_slot,
         );
     } else {
-        notify_ui(ui_ctx_slot);
+        *disk_refresh_ticks = disk_refresh_ticks.wrapping_add(1);
+        if *disk_refresh_ticks >= 5 {
+            *disk_refresh_ticks = 0;
+            run_disk_validation(
+                &current_settings.recording.output_directory,
+                snapshot,
+                ui_ctx_slot,
+            );
+        } else {
+            notify_ui(ui_ctx_slot);
+        }
     }
 }
 
@@ -1146,6 +1440,7 @@ async fn stop_recording_session(
             snapshot,
         )
         .await;
+        refresh_history_snapshot(history_store, snapshot, ui_ctx_slot).await;
         run_disk_validation(
             &current_settings.recording.output_directory,
             snapshot,
@@ -1579,6 +1874,7 @@ async fn poll_active_compression(
             snapshot,
             ui_ctx_slot,
         );
+        refresh_history_snapshot(history_store, snapshot, ui_ctx_slot).await;
     } else {
         notify_ui(ui_ctx_slot);
     }
@@ -1831,6 +2127,42 @@ async fn refresh_audio_devices(
     notify_ui(ui_ctx_slot);
 }
 
+async fn refresh_history_snapshot(
+    history_store: &Arc<dyn HistoryStore>,
+    snapshot: &Arc<RwLock<AppSnapshot>>,
+    ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
+) {
+    let store = Arc::clone(history_store);
+    let result = tokio::task::spawn_blocking(move || {
+        let mut entries = store.load_all()?;
+        entries.sort_by(|a, b| b.recorded_at_utc.cmp(&a.recorded_at_utc));
+        let statuses = entries
+            .into_iter()
+            .map(|entry| {
+                let file_exists = entry.file_path.exists();
+                HistoryEntryStatus { entry, file_exists }
+            })
+            .collect::<Vec<_>>();
+        Ok::<Vec<HistoryEntryStatus>, crate::utils::StorageError>(statuses)
+    })
+    .await;
+
+    match result {
+        Ok(Ok(entries)) => {
+            if let Ok(mut guard) = snapshot.write() {
+                guard.history_entries = entries;
+            }
+            notify_ui(ui_ctx_slot);
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "Failed to refresh history snapshot");
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "History refresh task panicked");
+        }
+    }
+}
+
 fn notify_ui(ui_ctx_slot: &Arc<OnceLock<egui::Context>>) {
     if let Some(ctx) = ui_ctx_slot.get() {
         ctx.request_repaint();
@@ -2054,6 +2386,265 @@ mod tests {
         assert_eq!(
             snap.selected_source,
             Some(SelectedSource::Window(updated_win))
+        );
+    }
+
+    fn test_snapshot() -> AppSnapshot {
+        let temp_dir = TempDir::new().expect("tempdir");
+        let bin_dir = temp_dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("create bin");
+        fs::write(bin_dir.join("ffmpeg.exe"), b"stub").expect("write ffmpeg");
+        fs::write(bin_dir.join("ffprobe.exe"), b"stub").expect("write ffprobe");
+        let paths = AppPaths::resolve_with_exe_dir(temp_dir.path()).expect("resolve paths");
+        UniversalRecorderApp::initial_snapshot(&paths)
+    }
+
+    #[test]
+    fn shortcut_dispatch_f9_starts_and_stops_recording() {
+        let mut snap = test_snapshot();
+        let mut history_ui = HistoryUiState::default();
+
+        // Without selected source, F9 should not start recording.
+        let out = dispatch_shortcut_intent(
+            ShortcutInput {
+                f9_pressed: true,
+                ..Default::default()
+            },
+            &snap,
+            &mut history_ui,
+            ThemeMode::Dark,
+        );
+        assert!(out.actions.is_empty());
+
+        // With selected source and Idle state, F9 starts recording.
+        snap.selected_source = Some(SelectedSource::Display(sample_display()));
+        let out = dispatch_shortcut_intent(
+            ShortcutInput {
+                f9_pressed: true,
+                ..Default::default()
+            },
+            &snap,
+            &mut history_ui,
+            ThemeMode::Dark,
+        );
+        assert_eq!(out.actions, vec![UiAction::StartRecording]);
+
+        // While Recording or Paused, F9 stops recording.
+        for state in [RecordingState::Recording, RecordingState::Paused] {
+            snap.recording_state = state;
+            let out = dispatch_shortcut_intent(
+                ShortcutInput {
+                    f9_pressed: true,
+                    ..Default::default()
+                },
+                &snap,
+                &mut history_ui,
+                ThemeMode::Dark,
+            );
+            assert_eq!(out.actions, vec![UiAction::StopRecording]);
+        }
+    }
+
+    #[test]
+    fn shortcut_dispatch_f10_pauses_and_resumes_recording() {
+        let mut snap = test_snapshot();
+        let mut history_ui = HistoryUiState::default();
+
+        // Idle -> F10 does nothing.
+        let out = dispatch_shortcut_intent(
+            ShortcutInput {
+                f10_pressed: true,
+                ..Default::default()
+            },
+            &snap,
+            &mut history_ui,
+            ThemeMode::Dark,
+        );
+        assert!(out.actions.is_empty());
+
+        snap.recording_state = RecordingState::Recording;
+        let out = dispatch_shortcut_intent(
+            ShortcutInput {
+                f10_pressed: true,
+                ..Default::default()
+            },
+            &snap,
+            &mut history_ui,
+            ThemeMode::Dark,
+        );
+        assert_eq!(out.actions, vec![UiAction::PauseRecording]);
+
+        snap.recording_state = RecordingState::Paused;
+        let out = dispatch_shortcut_intent(
+            ShortcutInput {
+                f10_pressed: true,
+                ..Default::default()
+            },
+            &snap,
+            &mut history_ui,
+            ThemeMode::Dark,
+        );
+        assert_eq!(out.actions, vec![UiAction::ResumeRecording]);
+    }
+
+    #[test]
+    fn shortcut_dispatch_ctrl_digits_and_theme_toggle() {
+        let snap = test_snapshot();
+        let mut history_ui = HistoryUiState::default();
+
+        for (idx, expected_view) in NavView::ALL.iter().enumerate() {
+            let out = dispatch_shortcut_intent(
+                ShortcutInput {
+                    ctrl_digit: Some((idx + 1) as u8),
+                    ..Default::default()
+                },
+                &snap,
+                &mut history_ui,
+                ThemeMode::Dark,
+            );
+            assert_eq!(out.actions, vec![UiAction::SelectView(*expected_view)]);
+        }
+
+        let dark_to_light = dispatch_shortcut_intent(
+            ShortcutInput {
+                ctrl_t_pressed: true,
+                ..Default::default()
+            },
+            &snap,
+            &mut history_ui,
+            ThemeMode::Dark,
+        );
+        assert_eq!(dark_to_light.toggled_theme, Some(ThemeMode::Light));
+
+        let light_to_dark = dispatch_shortcut_intent(
+            ShortcutInput {
+                ctrl_t_pressed: true,
+                ..Default::default()
+            },
+            &snap,
+            &mut history_ui,
+            ThemeMode::Light,
+        );
+        assert_eq!(light_to_dark.toggled_theme, Some(ThemeMode::Dark));
+    }
+
+    #[test]
+    fn shortcut_dispatch_suppresses_non_escape_when_wants_keyboard_input() {
+        let mut snap = test_snapshot();
+        snap.selected_source = Some(SelectedSource::Display(sample_display()));
+        snap.recording_state = RecordingState::Recording;
+        snap.recording_notice = Some("Notice".to_string());
+
+        let mut history_ui = HistoryUiState {
+            rename_target: Some(("id-1".to_string(), "draft.mp4".to_string())),
+            delete_target: Some(("id-2".to_string(), "old.mp4".to_string(), true)),
+            ..Default::default()
+        };
+
+        // TextEdit has focus: F9, F10, Ctrl+2, Ctrl+T must all be suppressed, while Esc dismisses rename modal first.
+        let out = dispatch_shortcut_intent(
+            ShortcutInput {
+                wants_keyboard_input: true,
+                escape_pressed: true,
+                f9_pressed: true,
+                f10_pressed: true,
+                ctrl_t_pressed: true,
+                ctrl_digit: Some(2),
+            },
+            &snap,
+            &mut history_ui,
+            ThemeMode::Dark,
+        );
+        assert!(history_ui.rename_target.is_none());
+        assert!(history_ui.delete_target.is_some());
+        assert!(out.actions.is_empty());
+        assert!(out.toggled_theme.is_none());
+
+        // Second Esc dismisses delete modal.
+        let out2 = dispatch_shortcut_intent(
+            ShortcutInput {
+                wants_keyboard_input: true,
+                escape_pressed: true,
+                ..Default::default()
+            },
+            &snap,
+            &mut history_ui,
+            ThemeMode::Dark,
+        );
+        assert!(history_ui.delete_target.is_none());
+        assert!(out2.actions.is_empty());
+
+        // Third Esc dismisses recording_notice.
+        let out3 = dispatch_shortcut_intent(
+            ShortcutInput {
+                wants_keyboard_input: true,
+                escape_pressed: true,
+                ..Default::default()
+            },
+            &snap,
+            &mut history_ui,
+            ThemeMode::Dark,
+        );
+        assert_eq!(out3.actions, vec![UiAction::DismissRecordingNotice]);
+    }
+
+    #[test]
+    fn history_and_shell_ui_actions_translate_correctly() {
+        let p = PathBuf::from(r"C:\Recordings\clip.mp4");
+        assert_eq!(
+            UniversalRecorderApp::translate_action(UiAction::RefreshHistory),
+            Some(CoordinatorCommand::Ui(UiCommand::RefreshHistory))
+        );
+        assert_eq!(
+            UniversalRecorderApp::translate_action(UiAction::OpenHistoryFile(p.clone())),
+            Some(CoordinatorCommand::Ui(UiCommand::OpenHistoryFile(p.clone())))
+        );
+        assert_eq!(
+            UniversalRecorderApp::translate_action(UiAction::OpenHistoryFolder(p.clone())),
+            Some(CoordinatorCommand::Ui(UiCommand::OpenHistoryFolder(
+                p.clone()
+            )))
+        );
+        assert_eq!(
+            UniversalRecorderApp::translate_action(UiAction::PlayHistoryFile(p.clone())),
+            Some(CoordinatorCommand::Ui(UiCommand::PlayHistoryFile(p.clone())))
+        );
+        assert_eq!(
+            UniversalRecorderApp::translate_action(UiAction::RenameHistoryEntry {
+                id: "1".into(),
+                new_name: "new.mp4".into()
+            }),
+            Some(CoordinatorCommand::Ui(UiCommand::RenameHistoryEntry {
+                id: "1".into(),
+                new_name: "new.mp4".into()
+            }))
+        );
+        assert_eq!(
+            UniversalRecorderApp::translate_action(UiAction::DeleteHistoryEntry {
+                id: "1".into(),
+                delete_file: true
+            }),
+            Some(CoordinatorCommand::Ui(UiCommand::DeleteHistoryEntry {
+                id: "1".into(),
+                delete_file: true
+            }))
+        );
+        assert_eq!(
+            UniversalRecorderApp::translate_action(UiAction::RelinkHistoryEntry {
+                id: "1".into(),
+                new_path: p.clone()
+            }),
+            Some(CoordinatorCommand::Ui(UiCommand::RelinkHistoryEntry {
+                id: "1".into(),
+                new_path: p.clone()
+            }))
+        );
+        assert_eq!(
+            UniversalRecorderApp::translate_action(UiAction::OpenLogsFolder),
+            Some(CoordinatorCommand::Ui(UiCommand::OpenLogsFolder))
+        );
+        assert!(
+            UniversalRecorderApp::translate_action(UiAction::CompressHistoryEntry(p)).is_none()
         );
     }
 }
