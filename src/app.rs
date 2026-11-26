@@ -447,18 +447,22 @@ pub(crate) fn dispatch_shortcut_intent(
 ) -> ShortcutOutcome {
     let mut outcome = ShortcutOutcome::default();
 
-    // `Esc` always dismisses open modals or notices even when a modal TextEdit has focus.
+    // `Esc` closes open modals even when a modal TextEdit has focus,
+    // and only dismisses `recording_notice` when not typing in a text field.
     if input.escape_pressed {
         if history_ui.rename_target.is_some() {
             history_ui.rename_target = None;
+            return outcome;
         } else if history_ui.delete_target.is_some() {
             history_ui.delete_target = None;
-        } else if snapshot.recording_notice.is_some() {
+            return outcome;
+        } else if !input.wants_keyboard_input && snapshot.recording_notice.is_some() {
             outcome.actions.push(UiAction::DismissRecordingNotice);
         }
     }
 
-    if input.wants_keyboard_input {
+    let modal_open = history_ui.rename_target.is_some() || history_ui.delete_target.is_some();
+    if input.wants_keyboard_input || modal_open {
         return outcome;
     }
 
@@ -2574,7 +2578,7 @@ mod tests {
         assert!(history_ui.delete_target.is_none());
         assert!(out2.actions.is_empty());
 
-        // Third Esc dismisses recording_notice.
+        // Third Esc while still typing (`wants_keyboard_input: true`) must NOT dismiss `recording_notice`.
         let out3 = dispatch_shortcut_intent(
             ShortcutInput {
                 wants_keyboard_input: true,
@@ -2585,7 +2589,38 @@ mod tests {
             &mut history_ui,
             ThemeMode::Dark,
         );
-        assert_eq!(out3.actions, vec![UiAction::DismissRecordingNotice]);
+        assert!(out3.actions.is_empty());
+
+        // Esc when not typing (`wants_keyboard_input: false`) dismisses `recording_notice`.
+        let out4 = dispatch_shortcut_intent(
+            ShortcutInput {
+                wants_keyboard_input: false,
+                escape_pressed: true,
+                ..Default::default()
+            },
+            &snap,
+            &mut history_ui,
+            ThemeMode::Dark,
+        );
+        assert_eq!(out4.actions, vec![UiAction::DismissRecordingNotice]);
+
+        // Open modal suppresses global shortcuts even when `wants_keyboard_input` is false.
+        history_ui.delete_target = Some(("id-3".to_string(), "clip.mp4".to_string(), true));
+        let out5 = dispatch_shortcut_intent(
+            ShortcutInput {
+                wants_keyboard_input: false,
+                f9_pressed: true,
+                f10_pressed: true,
+                ctrl_t_pressed: true,
+                ctrl_digit: Some(2),
+                ..Default::default()
+            },
+            &snap,
+            &mut history_ui,
+            ThemeMode::Dark,
+        );
+        assert!(out5.actions.is_empty());
+        assert!(out5.toggled_theme.is_none());
     }
 
     #[test]

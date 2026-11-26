@@ -102,6 +102,7 @@ pub fn render(
     });
     ui.add_space(6.0);
 
+    let mut rename_just_opened = false;
     if filtered.is_empty() {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -281,6 +282,7 @@ pub fn render(
 
         if let Some(target) = open_rename {
             history_ui.rename_target = Some(target);
+            rename_just_opened = true;
         }
         if let Some(target) = open_delete {
             history_ui.delete_target = Some(target);
@@ -305,6 +307,9 @@ pub fn render(
                         .desired_width(320.0)
                         .char_limit(MAX_RENAME_LEN),
                 );
+                if rename_just_opened {
+                    resp.request_focus();
+                }
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     submit = true;
                 }
