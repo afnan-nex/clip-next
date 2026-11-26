@@ -1,6 +1,6 @@
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -103,17 +103,46 @@ pub fn shell_open_path(path: &Path) -> Result<(), String> {
     }
 }
 
+fn resolve_explorer_exe() -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot")
+        && !root.is_empty()
+    {
+        let candidate = PathBuf::from(root).join("explorer.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(r"C:\Windows\explorer.exe")
+}
+
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    const VERBATIM_PREFIX: [u16; 4] = [92, 92, 63, 92]; // `\\?\`
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.starts_with(&VERBATIM_PREFIX) {
+        PathBuf::from(OsString::from_wide(&wide[4..]))
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Reveal and select an existing file in Windows Explorer via discrete arguments (`T-07-01`).
 pub fn shell_reveal_in_explorer(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("File does not exist: {}", path.display()));
     }
 
-    Command::new("explorer.exe")
-        .arg(format!("/select,{}", path.display()))
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let clean_path = strip_windows_verbatim_prefix(&canonical);
+
+    let mut select_arg = OsString::from("/select,");
+    select_arg.push(clean_path.as_os_str());
+
+    let explorer = resolve_explorer_exe();
+    Command::new(&explorer)
+        .arg(&select_arg)
         .spawn()
         .map(|_| ())
-        .map_err(|e| format!("Failed to launch explorer.exe: {e}"))
+        .map_err(|e| format!("Failed to launch '{}': {e}", explorer.display()))
 }
 
 #[cfg(test)]
