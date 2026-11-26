@@ -13,7 +13,7 @@ Requirements for initial production-ready Windows x64 release. Each maps to road
 - [x] **FND-02**: Application discovers bundled `bin/ffmpeg.exe` and `bin/ffprobe.exe` relative to the executable, verifies versions and supported encoders (`libx264`, `libx265`, NVENC, Quick Sync, AMF) via 1-frame startup runtime probes, and never depends on system-installed FFmpeg
 - [x] **FND-03**: Application persists user preferences atomically in `config/settings.json` via Serde (general, recording, audio, compression, advanced settings) and resolves devices dynamically
 - [x] **FND-04**: Application writes structured diagnostic logs to `logs/` and validates output folder writability and available disk space before recording or compression
-- [ ] **FND-05**: Application bundles required FFmpeg license notices (`bin/licenses/`, `docs/ffmpeg-licensing.md`) and ships both portable `.zip` and standalone Windows installer builds
+- [x] **FND-05**: Application bundles required FFmpeg license notices (`bin/licenses/`, `docs/ffmpeg-licensing.md`) and ships both portable `.zip` and standalone Windows installer builds
 
 ### Window & Display Sources
 
@@ -45,7 +45,7 @@ Requirements for initial production-ready Windows x64 release. Each maps to road
 - [x] **REC-02**: Application feeds raw video and independent PCM audio streams to bundled `ffmpeg.exe` over dedicated overlapped Windows named-pipe writer threads with continuous `stdout`/`stderr` draining and clean pipe-EOF finalization
 - [x] **REC-03**: User can record in MP4 (H.264/H.265 + AAC) and MKV (H.264/H.265/AV1 + AAC/Opus) across 6 quality presets (`Very low`, `Low`, `Balanced`, `High`, `Very high`, `Custom`) with hardware encoder selection (`NVENC`, `Quick Sync`, `AMF`) and automatic offer/fallback to software (`libx264`/`libx265`) on hardware failure
 - [x] **REC-04**: Application preserves temporary/MKV recordings on FFmpeg crash or unexpected failure, attempts safe MKV recovery, logs failures, and never silently overwrites existing recordings
-- [ ] **REC-05**: Application optimizes high-resolution/60 FPS capture throughput via GPU-assisted BGRA→NV12 / downscaling where supported and sustains 30+ minute recordings without unbounded memory growth or A/V drift
+- [x] **REC-05**: Application optimizes high-resolution/60 FPS capture throughput via GPU-assisted BGRA→NV12 / downscaling where supported and sustains 30+ minute recordings without unbounded memory growth or A/V drift
 
 ### Target-Size Compression & History
 
@@ -103,7 +103,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | FND-02 | Phase 1 | Complete |
 | FND-03 | Phase 1 | Complete |
 | FND-04 | Phase 1 | Complete |
-| FND-05 | Phase 8 | Pending |
+| FND-05 | Phase 8 | Complete |
 | SRC-01 | Phase 2 | Complete |
 | SRC-02 | Phase 2 | Complete |
 | SRC-03 | Phase 2 | Complete |
@@ -123,7 +123,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | REC-02 | Phase 4 | Complete |
 | REC-03 | Phase 4 | Complete |
 | REC-04 | Phase 4 | Complete |
-| REC-05 | Phase 8 | Pending |
+| REC-05 | Phase 8 | Complete |
 | CMP-01 | Phase 6 | Complete |
 | CMP-02 | Phase 6 | Complete |
 | CMP-03 | Phase 6 | Complete |

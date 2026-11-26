@@ -19,7 +19,7 @@ Decimal phases appear between their surrounding integers in numeric order.
 - [x] **Phase 5: Independent WASAPI Audio & A/V Synchronization** - Add independent WASAPI loopback and microphone capture with meters, device-loss recovery, QPC silence synthesis, resampling, and all 5 audio modes. (completed 2026-11-25)
 - [x] **Phase 6: Target-Size Compression Engine & Recording History Metadata** - Implement FFprobe inspection, overhead-budgeted bitrate calculation, two-pass/multipass 4-mode compression into MP4/MKV/WebM, and persistent recording history metadata. (completed 2026-11-26)
 - [x] **Phase 7: Complete Native UI, Shortcuts & User Workflows** - Deliver all 7 desktop views, Dark/Light themes, keyboard shortcuts, live recording telemetry, and full Recording History file actions. (completed 2026-11-26)
-- [ ] **Phase 8: GPU Pipeline Optimization, Soak Verification & Standalone Packaging** - Add GPU-assisted BGRA-to-NV12 conversion, validate 30+ minute endurance soak reliability, and ship portable ZIP and installer builds with FFmpeg license notices.
+- [x] **Phase 8: GPU Pipeline Optimization, Soak Verification & Standalone Packaging** - Add GPU-assisted BGRA-to-NV12 conversion, validate 30+ minute endurance soak reliability, and ship portable ZIP and installer builds with FFmpeg license notices. (completed 2026-11-26)
 
 ## Phase Details
 
@@ -188,20 +188,20 @@ Plans:
   1. GPU-assisted BGRA-to-NV12 conversion and preview downscaling (with automatic fallback when unsupported or hardware encoder sessions exhaust) sustains 1080p60/high-resolution capture without saturating CPU or pipe bandwidth.
   2. Extended 30+ minute continuous recording soak tests complete with flat bounded memory, `<50 ms` A/V drift, verified audio hot-unplug resilience, and crash-recovery checks on clean Windows x64 environments without system FFmpeg or internet access.
   3. Portable `.zip` archive and standalone Windows x64 installer embed icon/version/PerMonitorV2 metadata and ship `bin/ffmpeg.exe`, `bin/ffprobe.exe`, `bin/licenses/`, and `docs/ffmpeg-licensing.md` cleanly.
-**Plans:** 4 plans
+**Plans:** 4/4 plans complete
 
 Plans:
 **Wave 1**
-- [ ] 08-01-PLAN.md — Tracer: D3D11 Video Processor BGRA-to-NV12 converter, CPU BT.709 fallback, and PipePixelFormat recorder pipeline
+- [x] 08-01-PLAN.md — Tracer: D3D11 Video Processor BGRA-to-NV12 converter, CPU BT.709 fallback, and PipePixelFormat recorder pipeline
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 08-02-PLAN.md — Integrate GPU NV12 conversion and fallback into WGC/DXGI capture backends, freshness/preview, and App coordinator
+- [x] 08-02-PLAN.md — Integrate GPU NV12 conversion and fallback into WGC/DXGI capture backends, freshness/preview, and App coordinator
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 08-03-PLAN.md — Add Win32_System_ProcessStatus and offline soak/endurance verification harness (tests/soak_endurance.rs)
+- [x] 08-03-PLAN.md — Add Win32_System_ProcessStatus and offline soak/endurance verification harness (tests/soak_endurance.rs)
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 08-04-PLAN.md — Embed Windows metadata/manifest via winresource, FFmpeg GPLv3 licensing docs, portable ZIP, and Inno Setup 6 script
+- [x] 08-04-PLAN.md — Embed Windows metadata/manifest via winresource, FFmpeg GPLv3 licensing docs, portable ZIP, and Inno Setup 6 script
 
 ## Progress
 
@@ -217,4 +217,4 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8
 | 5. Independent WASAPI Audio & A/V Synchronization | 4/4 | Complete    | 2026-11-25 |
 | 6. Target-Size Compression Engine & Recording History Metadata | 4/4 | Complete    | 2026-11-26 |
 | 7. Complete Native UI, Shortcuts & User Workflows | 3/3 | Complete    | 2026-11-26 |
-| 8. GPU Pipeline Optimization, Soak Verification & Standalone Packaging | 0/TBD | Not started | - |
+| 8. GPU Pipeline Optimization, Soak Verification & Standalone Packaging | 4/4 | Complete    | 2026-11-26 |

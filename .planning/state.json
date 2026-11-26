@@ -41,13 +41,13 @@
     {
       "number": "8",
       "name": "GPU Pipeline Optimization, Soak Verification & Standalone Packaging",
-      "status": "pending"
+      "status": "complete"
     }
   ],
   "next": {
-    "command": "/gsd-progress --next",
-    "label": "Advance to the next step",
-    "reason": "Phase 8 of 8 · 87% · executing"
+    "command": "/gsd-new-milestone",
+    "label": "Start a new milestone",
+    "reason": "All phases complete — start a new milestone"
   },
-  "updated_at": "2026-11-26T09:23:28.261Z"
+  "updated_at": "2026-11-26T10:10:07.951Z"
 }
