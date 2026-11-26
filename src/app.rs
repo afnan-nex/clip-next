@@ -714,6 +714,7 @@ async fn run_coordinator_loop(
             _ = compression_tick.tick(), if active_compression.is_some() => {
                 poll_active_compression(
                     &mut active_compression,
+                    &current_settings,
                     &history_store,
                     &snapshot,
                     &ui_ctx_slot,
@@ -1476,12 +1477,16 @@ async fn record_completed_recording_history(
         return;
     };
 
-    let (width, height) = match snapshot.read() {
-        Ok(guard) => (
-            guard.capture_metrics.source_width,
-            guard.capture_metrics.source_height,
-        ),
-        Err(_) => (0, 0),
+    let (width, height) = if status.telemetry.width > 0 && status.telemetry.height > 0 {
+        (status.telemetry.width, status.telemetry.height)
+    } else {
+        match snapshot.read() {
+            Ok(guard) => (
+                guard.capture_metrics.source_width,
+                guard.capture_metrics.source_height,
+            ),
+            Err(_) => (0, 0),
+        }
     };
 
     let file_size_bytes = if status.telemetry.bytes_written > 0 {
@@ -1793,6 +1798,7 @@ fn handle_start_compression(
 
 async fn poll_active_compression(
     active_compression: &mut Option<CompressionJobHandle>,
+    current_settings: &AppSettings,
     history_store: &Arc<dyn HistoryStore>,
     snapshot: &Arc<RwLock<AppSnapshot>>,
     ui_ctx_slot: &Arc<OnceLock<egui::Context>>,
@@ -1871,10 +1877,7 @@ async fn poll_active_compression(
             }
         }
         run_disk_validation(
-            &snapshot
-                .read()
-                .map(|g| g.recordings_dir.clone())
-                .unwrap_or_default(),
+            &current_settings.recording.output_directory,
             snapshot,
             ui_ctx_slot,
         );
