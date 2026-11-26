@@ -24,13 +24,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub use compatibility::{CaptureStatusDescriptor, describe_status, status_guidance};
 pub use display_capture::DxgiDisplayCapture;
 pub use frame_monitor::{
-    FROZEN_THRESHOLD_HNS, FrameFreshnessMonitor, MINIMIZED_PROBE_THRESHOLD_HNS, analyze_bgra_frame,
+    FROZEN_THRESHOLD_HNS, FrameFreshnessMonitor, MINIMIZED_PROBE_THRESHOLD_HNS,
+    analyze_bgra_frame, analyze_nv12_frame,
 };
+pub use gpu_convert::GpuConvertTarget;
 pub use minimized_capture::{MinimizedProbeOutcome, probe_minimized_window};
-pub use preview::{PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH, PreviewSlot, downscale_bgra_to_rgba};
+pub use preview::{
+    PREVIEW_MAX_HEIGHT, PREVIEW_MAX_WIDTH, PreviewSlot, downscale_bgra_to_rgba,
+    downscale_nv12_to_rgba,
+};
 pub use window_capture::WgcWindowCapture;
 
-use crate::capture::backend::{CaptureBackend, CaptureStopHandle, RawCaptureFrame};
+use crate::capture::backend::{
+    CaptureBackend, CaptureStopHandle, PipePixelFormat, RawCaptureFrame,
+};
 use crate::recorder::RecordingFrameSlot;
 use crate::utils::{
     AppSnapshot, QpcClock, SelectedSource, WindowId,
@@ -84,6 +91,7 @@ pub fn query_window_normal_dimensions(window_id: WindowId) -> Option<(u32, u32)>
 pub struct CaptureManagerHandle {
     stop_handle: CaptureStopHandle,
     recording_sink: Arc<Mutex<Option<Arc<RecordingFrameSlot>>>>,
+    gpu_target: Arc<Mutex<Option<GpuConvertTarget>>>,
 }
 
 impl CaptureManagerHandle {
@@ -120,6 +128,8 @@ impl CaptureManagerHandle {
         let ui_ctx_err = Arc::clone(&ui_ctx_slot);
         let recording_sink = Arc::new(Mutex::new(initial_sink));
         let sink_for_worker = Arc::clone(&recording_sink);
+        let gpu_target = Arc::new(Mutex::new(None));
+        let gpu_target_for_worker = Arc::clone(&gpu_target);
 
         let stop_handle = match thread::Builder::new()
             .name("ur-capture-manager".to_string())
@@ -130,6 +140,7 @@ impl CaptureManagerHandle {
                     &stop_flag,
                     &preview_slot,
                     &sink_for_worker,
+                    gpu_target_for_worker,
                     &snapshot,
                     &ui_ctx_slot,
                 );
@@ -150,6 +161,7 @@ impl CaptureManagerHandle {
         Self {
             stop_handle,
             recording_sink,
+            gpu_target,
         }
     }
 
@@ -160,8 +172,17 @@ impl CaptureManagerHandle {
         }
     }
 
+    /// Configures the active GPU BGRA-to-NV12 conversion target (`Some`) or restores
+    /// native BGRA preview mode (`None`).
+    pub fn set_gpu_convert_target(&self, target: Option<GpuConvertTarget>) {
+        if let Ok(mut guard) = self.gpu_target.lock() {
+            *guard = target;
+        }
+    }
+
     /// Deterministically stops the active capture session and joins its worker thread.
     pub fn stop(&mut self) {
+        self.set_gpu_convert_target(None);
         self.set_recording_sink(None);
         self.stop_handle.stop();
     }
@@ -177,12 +198,14 @@ fn forward_frame_to_recording_sink(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_capture_manager_loop(
     source: SelectedSource,
     cursor_visible: bool,
     stop_flag: &AtomicBool,
     preview_slot: &PreviewSlot,
     recording_sink: &Mutex<Option<Arc<RecordingFrameSlot>>>,
+    gpu_target: Arc<Mutex<Option<GpuConvertTarget>>>,
     snapshot: &RwLock<AppSnapshot>,
     ui_ctx_slot: &OnceLock<egui::Context>,
 ) {
@@ -190,17 +213,19 @@ fn run_capture_manager_loop(
     let (status_tx, status_rx) = bounded::<CaptureStatus>(8);
 
     let mut backend: Box<dyn CaptureBackend> = match &source {
-        SelectedSource::Window(win) => Box::new(WgcWindowCapture::start(
+        SelectedSource::Window(win) => Box::new(WgcWindowCapture::start_with_gpu_target(
             win.id,
             cursor_visible,
             frame_tx,
             Some(status_tx),
+            gpu_target,
         )),
-        SelectedSource::Display(disp) => Box::new(DxgiDisplayCapture::start(
+        SelectedSource::Display(disp) => Box::new(DxgiDisplayCapture::start_with_gpu_target(
             disp.target,
             cursor_visible,
             frame_tx,
             Some(status_tx),
+            gpu_target,
         )),
     };
 
@@ -230,25 +255,36 @@ fn run_capture_manager_loop(
                     frame = newer;
                 }
 
-                monitor.on_frame(
-                    &frame.bgra,
+                monitor.on_frame_with_format(
+                    frame.pixel_bytes(),
                     frame.width,
                     frame.height,
                     frame.qpc_hns,
                     is_minimized,
                     frame.backend,
+                    frame.pixel_format,
                 );
 
-                if preview_slot.is_enabled()
-                    && let Some(preview) = downscale_bgra_to_rgba(
-                        &frame.bgra,
-                        frame.width,
-                        frame.height,
-                        PREVIEW_MAX_WIDTH,
-                        PREVIEW_MAX_HEIGHT,
-                    )
-                {
-                    frame_published = preview_slot.publish(preview);
+                if preview_slot.is_enabled() {
+                    let preview_opt = match frame.pixel_format {
+                        PipePixelFormat::Bgra => downscale_bgra_to_rgba(
+                            frame.pixel_bytes(),
+                            frame.width,
+                            frame.height,
+                            PREVIEW_MAX_WIDTH,
+                            PREVIEW_MAX_HEIGHT,
+                        ),
+                        PipePixelFormat::Nv12 => downscale_nv12_to_rgba(
+                            frame.pixel_bytes(),
+                            frame.width,
+                            frame.height,
+                            PREVIEW_MAX_WIDTH,
+                            PREVIEW_MAX_HEIGHT,
+                        ),
+                    };
+                    if let Some(preview) = preview_opt {
+                        frame_published = preview_slot.publish(preview);
+                    }
                 }
 
                 forward_frame_to_recording_sink(recording_sink, frame);

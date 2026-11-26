@@ -1,6 +1,6 @@
 use std::ffi::c_void;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -31,6 +31,7 @@ use windows::core::{HRESULT, HSTRING, Interface};
 use crate::capture::backend::{
     CaptureBackend, CaptureStopHandle, RawCaptureFrame, copy_d3d11_staging_bgra,
 };
+use crate::capture::gpu_convert::{D3D11VideoConverter, GpuConvertTarget, bgra_to_nv12_bt709};
 use crate::utils::{ActiveBackend, CaptureStatus, QpcClock, WindowId, WinrtMtaGuard};
 
 /// `ERROR_INVALID_WINDOW_HANDLE` (0x80070578) as an `HRESULT`.
@@ -82,6 +83,23 @@ impl WgcWindowCapture {
         frame_tx: Sender<RawCaptureFrame>,
         status_tx: Option<Sender<CaptureStatus>>,
     ) -> Self {
+        Self::start_with_gpu_target(
+            window_id,
+            cursor_visible,
+            frame_tx,
+            status_tx,
+            Arc::new(Mutex::new(None)),
+        )
+    }
+
+    /// Starts WGC window capture with a shared optional [`GpuConvertTarget`] for GPU BGRA-to-NV12 conversion.
+    pub fn start_with_gpu_target(
+        window_id: WindowId,
+        cursor_visible: bool,
+        frame_tx: Sender<RawCaptureFrame>,
+        status_tx: Option<Sender<CaptureStatus>>,
+        gpu_target: Arc<Mutex<Option<GpuConvertTarget>>>,
+    ) -> Self {
         let stop_requested = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop_requested);
         let status_tx_err = status_tx.clone();
@@ -95,6 +113,7 @@ impl WgcWindowCapture {
                     &stop_flag,
                     &frame_tx,
                     status_tx.as_ref(),
+                    &gpu_target,
                 ) {
                     let mapped = classify_wgc_hresult(err.code());
                     tracing::warn!(
@@ -142,6 +161,7 @@ fn run_wgc_window_loop(
     stop_flag: &AtomicBool,
     frame_tx: &Sender<RawCaptureFrame>,
     status_tx: Option<&Sender<CaptureStatus>>,
+    gpu_target: &Mutex<Option<GpuConvertTarget>>,
 ) -> windows::core::Result<()> {
     let _winrt_guard = WinrtMtaGuard::enter_mta()?;
     let clock = QpcClock::new();
@@ -230,6 +250,8 @@ fn run_wgc_window_loop(
     session.StartCapture()?;
 
     let mut staging_tex: Option<(u32, u32, ID3D11Texture2D)> = None;
+    let mut video_converter: Option<D3D11VideoConverter> = None;
+    let mut gpu_fallback_warned = false;
 
     while !stop_flag.load(Ordering::Acquire) {
         if closed_flag.load(Ordering::Acquire) {
@@ -288,6 +310,52 @@ fn run_wgc_window_loop(
                 continue;
             };
 
+            let target_opt = gpu_target.lock().ok().and_then(|g| *g);
+            if let Some(target) = target_opt {
+                if video_converter.is_none() && !gpu_fallback_warned {
+                    match D3D11VideoConverter::new(d3d_device.clone(), d3d_context.clone()) {
+                        Ok(conv) => video_converter = Some(conv),
+                        Err(err) => {
+                            tracing::warn!(
+                                ?err,
+                                "D3D11VideoConverter init failed in WGC window capture; falling back to CPU BT.709 NV12"
+                            );
+                            gpu_fallback_warned = true;
+                        }
+                    }
+                }
+                if let Some(conv) = video_converter.as_mut() {
+                    match conv.convert_bgra_texture_to_nv12(
+                        &src_tex,
+                        w,
+                        h,
+                        target.width,
+                        target.height,
+                    ) {
+                        Ok(nv12) => {
+                            let _ = frame_tx.try_send(RawCaptureFrame::new_nv12(
+                                target.width,
+                                target.height,
+                                nv12,
+                                clock.now_hns(),
+                                ActiveBackend::Wgc,
+                            ));
+                            continue;
+                        }
+                        Err(err) => {
+                            if !gpu_fallback_warned {
+                                tracing::warn!(
+                                    ?err,
+                                    "VideoProcessorBlt NV12 conversion failed in WGC window capture; falling back to CPU BT.709 NV12"
+                                );
+                                gpu_fallback_warned = true;
+                            }
+                            video_converter = None;
+                        }
+                    }
+                }
+            }
+
             let needs_new_staging = staging_tex
                 .as_ref()
                 .is_none_or(|(sw, sh, _)| *sw != w || *sh != h);
@@ -321,13 +389,27 @@ fn run_wgc_window_loop(
                         d3d_context.Unmap(staging, 0);
                     }
                     if let Ok(bgra) = copy_res {
-                        let _ = frame_tx.try_send(RawCaptureFrame::new_bgra(
-                            w,
-                            h,
-                            bgra,
-                            clock.now_hns(),
-                            ActiveBackend::Wgc,
-                        ));
+                        if let Some(target) = target_opt {
+                            if let Ok(nv12) =
+                                bgra_to_nv12_bt709(&bgra, w, h, target.width, target.height)
+                            {
+                                let _ = frame_tx.try_send(RawCaptureFrame::new_nv12(
+                                    target.width,
+                                    target.height,
+                                    nv12,
+                                    clock.now_hns(),
+                                    ActiveBackend::Wgc,
+                                ));
+                            }
+                        } else {
+                            let _ = frame_tx.try_send(RawCaptureFrame::new_bgra(
+                                w,
+                                h,
+                                bgra,
+                                clock.now_hns(),
+                                ActiveBackend::Wgc,
+                            ));
+                        }
                     }
                 }
             }
@@ -341,6 +423,7 @@ fn run_wgc_window_loop(
     let _ = session.Close();
     let _ = frame_pool.Close();
 
+    drop(video_converter);
     drop(staging_tex);
     drop(session);
     drop(frame_pool);

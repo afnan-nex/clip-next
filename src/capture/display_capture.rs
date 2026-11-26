@@ -1,6 +1,6 @@
 use std::ffi::c_void;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -36,6 +36,7 @@ use windows::core::{HRESULT, HSTRING, Interface};
 use crate::capture::backend::{
     CaptureBackend, CaptureStopHandle, RawCaptureFrame, copy_d3d11_staging_bgra,
 };
+use crate::capture::gpu_convert::{D3D11VideoConverter, GpuConvertTarget, bgra_to_nv12_bt709};
 use crate::utils::{ActiveBackend, CaptureStatus, DisplayTarget, QpcClock, WinrtMtaGuard};
 
 /// Bounded backoff schedule (ms) for `DXGI_ERROR_ACCESS_LOST` recovery.
@@ -104,6 +105,23 @@ impl DxgiDisplayCapture {
         frame_tx: Sender<RawCaptureFrame>,
         status_tx: Option<Sender<CaptureStatus>>,
     ) -> Self {
+        Self::start_with_gpu_target(
+            target,
+            cursor_visible,
+            frame_tx,
+            status_tx,
+            Arc::new(Mutex::new(None)),
+        )
+    }
+
+    /// Starts display capture with a shared optional [`GpuConvertTarget`] for GPU BGRA-to-NV12 conversion.
+    pub fn start_with_gpu_target(
+        target: DisplayTarget,
+        cursor_visible: bool,
+        frame_tx: Sender<RawCaptureFrame>,
+        status_tx: Option<Sender<CaptureStatus>>,
+        gpu_target: Arc<Mutex<Option<GpuConvertTarget>>>,
+    ) -> Self {
         let stop_requested = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop_requested);
         let status_tx_err = status_tx.clone();
@@ -117,6 +135,7 @@ impl DxgiDisplayCapture {
                     &stop_flag,
                     &frame_tx,
                     status_tx.as_ref(),
+                    &gpu_target,
                 ) {
                     tracing::warn!(?target, ?err, "Display capture exited with error");
                     if let Some(tx) = &status_tx {
@@ -220,6 +239,7 @@ fn run_display_capture_loop(
     stop_flag: &AtomicBool,
     frame_tx: &Sender<RawCaptureFrame>,
     status_tx: Option<&Sender<CaptureStatus>>,
+    gpu_target: &Mutex<Option<GpuConvertTarget>>,
 ) -> windows::core::Result<()> {
     let _winrt_guard = WinrtMtaGuard::enter_mta()?;
     let clock = QpcClock::new();
@@ -231,6 +251,8 @@ fn run_display_capture_loop(
 
     let mut dupl: Option<IDXGIOutputDuplication> = None;
     let mut staging_cache: Option<(u32, u32, ID3D11Texture2D)> = None;
+    let mut video_converter: Option<D3D11VideoConverter> = None;
+    let mut gpu_fallback_warned = false;
     let mut access_lost_attempt = 0u32;
 
     while !stop_flag.load(Ordering::Acquire) {
@@ -248,6 +270,7 @@ fn run_display_capture_loop(
                         ?err,
                         "DXGI DuplicateOutput unsupported/denied; falling back to WGC CreateForMonitor"
                     );
+                    drop(video_converter);
                     return run_wgc_monitor_fallback(
                         target_monitor,
                         cursor_visible,
@@ -255,6 +278,7 @@ fn run_display_capture_loop(
                         frame_tx,
                         status_tx,
                         &clock,
+                        gpu_target,
                     );
                 }
                 Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
@@ -291,22 +315,21 @@ fn run_display_capture_loop(
                     unsafe { texture.GetDesc(&mut desc) };
                     if desc.Width > 0
                         && desc.Height > 0
-                        && let Ok(bgra) = copy_texture_to_bgra(
+                        && let Some(raw_frame) = capture_texture_frame(
                             &d3d_device,
                             &d3d_context,
                             &texture,
                             desc.Width,
                             desc.Height,
                             &mut staging_cache,
-                        )
-                    {
-                        let _ = frame_tx.try_send(RawCaptureFrame::new_bgra(
-                            desc.Width,
-                            desc.Height,
-                            bgra,
+                            &mut video_converter,
+                            &mut gpu_fallback_warned,
+                            gpu_target,
                             clock.now_hns(),
                             ActiveBackend::Dxgi,
-                        ));
+                        )
+                    {
+                        let _ = frame_tx.try_send(raw_frame);
                     }
                 }
                 let _ = unsafe { active_dupl.ReleaseFrame() };
@@ -334,6 +357,7 @@ fn run_display_capture_loop(
                 let _ = unsafe { active_dupl.ReleaseFrame() };
                 drop(dupl);
                 if should_fallback_to_wgc(hr) {
+                    drop(video_converter);
                     return run_wgc_monitor_fallback(
                         target_monitor,
                         cursor_visible,
@@ -341,6 +365,7 @@ fn run_display_capture_loop(
                         frame_tx,
                         status_tx,
                         &clock,
+                        gpu_target,
                     );
                 }
                 return Err(windows::core::Error::from(hr));
@@ -358,6 +383,7 @@ fn run_wgc_monitor_fallback(
     frame_tx: &Sender<RawCaptureFrame>,
     status_tx: Option<&Sender<CaptureStatus>>,
     clock: &QpcClock,
+    gpu_target: &Mutex<Option<GpuConvertTarget>>,
 ) -> windows::core::Result<()> {
     let mut d3d_device_opt: Option<ID3D11Device> = None;
     let mut d3d_context_opt: Option<ID3D11DeviceContext> = None;
@@ -453,6 +479,8 @@ fn run_wgc_monitor_fallback(
     }
 
     let mut staging_cache: Option<(u32, u32, ID3D11Texture2D)> = None;
+    let mut video_converter: Option<D3D11VideoConverter> = None;
+    let mut gpu_fallback_warned = false;
 
     while !stop_flag.load(Ordering::Acquire) && !item_closed.load(Ordering::Acquire) {
         let _ = wake_rx.recv_timeout(Duration::from_millis(50));
@@ -495,21 +523,20 @@ fn run_wgc_monitor_fallback(
             let Ok(texture) = (unsafe { access.GetInterface::<ID3D11Texture2D>() }) else {
                 continue;
             };
-            if let Ok(bgra) = copy_texture_to_bgra(
+            if let Some(raw_frame) = capture_texture_frame(
                 &d3d_device,
                 &d3d_context,
                 &texture,
                 content_size.Width as u32,
                 content_size.Height as u32,
                 &mut staging_cache,
+                &mut video_converter,
+                &mut gpu_fallback_warned,
+                gpu_target,
+                clock.now_hns(),
+                ActiveBackend::Wgc,
             ) {
-                let _ = frame_tx.try_send(RawCaptureFrame::new_bgra(
-                    content_size.Width as u32,
-                    content_size.Height as u32,
-                    bgra,
-                    clock.now_hns(),
-                    ActiveBackend::Wgc,
-                ));
+                let _ = frame_tx.try_send(raw_frame);
             }
         }
     }
@@ -535,6 +562,95 @@ fn configure_wgc_session_options(session: &GraphicsCaptureSession, cursor_visibl
     let border_prop = HSTRING::from("IsBorderRequired");
     if ApiInformation::IsPropertyPresent(&class_name, &border_prop).unwrap_or(false) {
         let _ = session.SetIsBorderRequired(false);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_texture_frame(
+    d3d_device: &ID3D11Device,
+    d3d_context: &ID3D11DeviceContext,
+    src_texture: &ID3D11Texture2D,
+    src_w: u32,
+    src_h: u32,
+    staging_cache: &mut Option<(u32, u32, ID3D11Texture2D)>,
+    video_converter: &mut Option<D3D11VideoConverter>,
+    gpu_fallback_warned: &mut bool,
+    gpu_target: &Mutex<Option<GpuConvertTarget>>,
+    qpc_hns: u64,
+    backend: ActiveBackend,
+) -> Option<RawCaptureFrame> {
+    let target_opt = gpu_target.lock().ok().and_then(|g| *g);
+    if let Some(target) = target_opt {
+        if video_converter.is_none() && !*gpu_fallback_warned {
+            match D3D11VideoConverter::new(d3d_device.clone(), d3d_context.clone()) {
+                Ok(conv) => *video_converter = Some(conv),
+                Err(err) => {
+                    tracing::warn!(
+                        ?err,
+                        "D3D11VideoConverter init failed in display capture; falling back to CPU BT.709 NV12"
+                    );
+                    *gpu_fallback_warned = true;
+                }
+            }
+        }
+        if let Some(conv) = video_converter.as_mut() {
+            match conv.convert_bgra_texture_to_nv12(
+                src_texture,
+                src_w,
+                src_h,
+                target.width,
+                target.height,
+            ) {
+                Ok(nv12) => {
+                    return Some(RawCaptureFrame::new_nv12(
+                        target.width,
+                        target.height,
+                        nv12,
+                        qpc_hns,
+                        backend,
+                    ));
+                }
+                Err(err) => {
+                    if !*gpu_fallback_warned {
+                        tracing::warn!(
+                            ?err,
+                            "VideoProcessorBlt NV12 conversion failed in display capture; falling back to CPU BT.709 NV12"
+                        );
+                        *gpu_fallback_warned = true;
+                    }
+                    *video_converter = None;
+                }
+            }
+        }
+    }
+
+    let bgra = copy_texture_to_bgra(
+        d3d_device,
+        d3d_context,
+        src_texture,
+        src_w,
+        src_h,
+        staging_cache,
+    )
+    .ok()?;
+
+    if let Some(target) = target_opt {
+        let nv12 = bgra_to_nv12_bt709(&bgra, src_w, src_h, target.width, target.height).ok()?;
+        Some(RawCaptureFrame::new_nv12(
+            target.width,
+            target.height,
+            nv12,
+            qpc_hns,
+            backend,
+        ))
+    } else {
+        Some(RawCaptureFrame::new_bgra(
+            src_w,
+            src_h,
+            bgra,
+            qpc_hns,
+            backend,
+        ))
     }
 }
 

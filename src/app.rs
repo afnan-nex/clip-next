@@ -1318,18 +1318,22 @@ async fn start_recording_session(
     match RecordingSessionHandle::start_with_cancel(config, cancel_token.clone()).await {
         Ok(session) => {
             let slot = session.frame_slot();
+            let gpu_target = session.gpu_convert_target();
             if let Some(capture) = active_capture.as_ref() {
+                capture.set_gpu_convert_target(gpu_target);
                 capture.set_recording_sink(Some(slot));
             } else {
                 preview_slot.set_enabled(current_settings.advanced.preview_enabled);
-                *active_capture = Some(CaptureManagerHandle::start_with_recording_sink(
+                let capture = CaptureManagerHandle::start_with_recording_sink(
                     source,
                     current_settings.recording.cursor_visible,
                     Arc::clone(preview_slot),
                     Some(slot),
                     Arc::clone(snapshot),
                     Arc::clone(ui_ctx_slot),
-                ));
+                );
+                capture.set_gpu_convert_target(gpu_target);
+                *active_capture = Some(capture);
             }
             let status = session.status();
             apply_recording_status(snapshot, &status);
@@ -1377,6 +1381,7 @@ async fn poll_active_recording(
         *disk_refresh_ticks = 0;
         if let Some(capture) = active_capture.as_ref() {
             capture.set_recording_sink(None);
+            capture.set_gpu_convert_target(None);
         }
         if let Some(mut done_session) = active_recording.take() {
             let final_status = done_session.stop().await;
@@ -1428,6 +1433,7 @@ async fn stop_recording_session(
 ) {
     if let Some(capture) = active_capture.as_ref() {
         capture.set_recording_sink(None);
+        capture.set_gpu_convert_target(None);
     }
 
     if let Some(mut session) = active_recording.take() {
