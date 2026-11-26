@@ -7,6 +7,9 @@ use crate::utils::{ActiveBackend, CaptureMetrics, CaptureStatus};
 /// Minimized-window stale frame threshold before triggering `PrintWindow` probe: 1.5 seconds in HNS (`D-02`).
 pub const MINIMIZED_PROBE_THRESHOLD_HNS: u64 = 15_000_000;
 
+/// Active `PrintWindow` fallback polling cadence while a minimized window is returning valid frames: 250 ms (`4 FPS`).
+pub const MINIMIZED_ACTIVE_POLL_HNS: u64 = 2_500_000;
+
 /// Minimized/stalled frame threshold before transitioning to `CaptureStatus::Frozen`: 2.5 seconds in HNS (`D-03`).
 pub const FROZEN_THRESHOLD_HNS: u64 = 25_000_000;
 
@@ -353,6 +356,15 @@ impl FrameFreshnessMonitor {
             return false;
         }
 
+        if self.status == CaptureStatus::Limited
+            && self.active_backend == ActiveBackend::PrintWindow
+        {
+            return match self.last_probe_qpc_hns {
+                Some(last_probe) => now_hns.saturating_sub(last_probe) >= MINIMIZED_ACTIVE_POLL_HNS,
+                None => true,
+            };
+        }
+
         let anchor = match self.stale_since_qpc_hns.or(self.last_fresh_qpc_hns) {
             Some(ts) => ts,
             None => return false,
@@ -383,7 +395,7 @@ impl FrameFreshnessMonitor {
                 bgra,
             } => {
                 let stats = analyze_bgra_frame(bgra, *width, *height);
-                if !stats.is_black && self.last_hash != Some(stats.hash) {
+                if !stats.is_black {
                     self.last_hash = Some(stats.hash);
                     self.last_fresh_qpc_hns = Some(now_hns);
                     self.stale_since_qpc_hns = None;
@@ -664,6 +676,52 @@ mod tests {
                 PipePixelFormat::Nv12
             ),
             CaptureStatus::Frozen
+        );
+    }
+
+    #[test]
+    fn static_non_black_print_window_stays_limited_and_polls_at_250ms() {
+        let mut monitor = FrameFreshnessMonitor::new();
+        let frame = solid_bgra(64, 64, 40, 120, 200, 255);
+        let t0 = 10_000_000;
+
+        // Visible WGC capture establishes hash.
+        assert_eq!(
+            monitor.on_frame(&frame, 64, 64, t0, false, ActiveBackend::Wgc),
+            CaptureStatus::Active
+        );
+
+        // Window is minimized; after 1.5s PrintWindow returns the same static non-black frame.
+        monitor.on_idle_tick(t0 + 1_000_000, true);
+        let t_probe1 = t0 + 1_000_000 + MINIMIZED_PROBE_THRESHOLD_HNS;
+        assert!(monitor.should_probe_minimized(t_probe1, true));
+        assert_eq!(
+            monitor.on_minimized_probe_result(
+                &MinimizedProbeOutcome::Frame {
+                    width: 64,
+                    height: 64,
+                    bgra: frame.clone(),
+                },
+                t_probe1,
+            ),
+            CaptureStatus::Limited
+        );
+        assert!(!monitor.restore_suggested());
+
+        // Subsequent PrintWindow poll at +250 ms continues returning Limited even for static content.
+        assert!(!monitor.should_probe_minimized(t_probe1 + 1_000_000, true));
+        let t_probe2 = t_probe1 + MINIMIZED_ACTIVE_POLL_HNS;
+        assert!(monitor.should_probe_minimized(t_probe2, true));
+        assert_eq!(
+            monitor.on_minimized_probe_result(
+                &MinimizedProbeOutcome::Frame {
+                    width: 64,
+                    height: 64,
+                    bgra: frame,
+                },
+                t_probe2,
+            ),
+            CaptureStatus::Limited
         );
     }
 }
