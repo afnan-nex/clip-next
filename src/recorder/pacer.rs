@@ -211,11 +211,68 @@ pub fn normalize_capture_frame<'a>(
             scratch.as_slice()
         }
         (PipePixelFormat::Bgra, PipePixelFormat::Nv12) => {
-            let tw = ensure_even_dimension(target_w) as usize;
-            let th = ensure_even_dimension(target_h) as usize;
-            scratch.clear();
-            scratch.resize(tw * th * 4, 0);
+            nv12_to_bgra_into(frame, target_w, target_h, scratch);
             scratch.as_slice()
+        }
+    }
+}
+
+fn nv12_to_bgra_into(
+    frame: &RawCaptureFrame,
+    target_w: u32,
+    target_h: u32,
+    scratch: &mut Vec<u8>,
+) {
+    let tw = ensure_even_dimension(target_w) as usize;
+    let th = ensure_even_dimension(target_h) as usize;
+    let total = tw * th * 4;
+    scratch.clear();
+    scratch.resize(total, 0);
+
+    let sw = frame.width as usize;
+    let sh = frame.height as usize;
+    if sw < 2 || sh < 2 || !sw.is_multiple_of(2) || !sh.is_multiple_of(2) {
+        return;
+    }
+    let src_y_bytes = sw * sh;
+    let src_total = src_y_bytes + sw * (sh / 2);
+    if frame.bgra.len() < src_total {
+        return;
+    }
+
+    let copy_w = sw.min(tw);
+    let copy_h = sh.min(th);
+    let src_x_off = sw.saturating_sub(tw) / 2;
+    let src_y_off = sh.saturating_sub(th) / 2;
+    let dst_x_off = tw.saturating_sub(sw) / 2;
+    let dst_y_off = th.saturating_sub(sh) / 2;
+
+    for row in 0..copy_h {
+        let sy = src_y_off + row;
+        let dy = dst_y_off + row;
+        let y_row = sy * sw;
+        let uv_row = src_y_bytes + (sy / 2) * sw;
+        for col in 0..copy_w {
+            let sx = src_x_off + col;
+            let dx = dst_x_off + col;
+            let y = frame.bgra[y_row + sx] as i32;
+            let uv_idx = uv_row + (sx & !1);
+            let u = frame.bgra[uv_idx] as i32;
+            let v = frame.bgra[uv_idx + 1] as i32;
+
+            let c = (y - 16).max(0);
+            let d = u - 128;
+            let e = v - 128;
+
+            let r = ((298 * c + 459 * e + 128) >> 8).clamp(0, 255) as u8;
+            let g = ((298 * c - 55 * d - 136 * e + 128) >> 8).clamp(0, 255) as u8;
+            let b = ((298 * c + 541 * d + 128) >> 8).clamp(0, 255) as u8;
+
+            let dst = (dy * tw + dx) * 4;
+            scratch[dst] = b;
+            scratch[dst + 1] = g;
+            scratch[dst + 2] = r;
+            scratch[dst + 3] = 255;
         }
     }
 }
@@ -566,5 +623,16 @@ mod tests {
         assert_eq!(out.len(), 4 * 4 * 3 / 2);
         assert!(out[..16].iter().all(|&y| y == 16));
         assert!(out[16..].iter().all(|&uv| uv == 128));
+    }
+
+    #[test]
+    fn normalize_capture_frame_converts_unexpected_nv12_on_bgra_pipe() {
+        let mut scratch = Vec::new();
+        let mut nv12_bytes = vec![235u8; 4 * 4];
+        nv12_bytes.extend(std::iter::repeat_n(128u8, 4 * 2));
+        let nv12 = RawCaptureFrame::new_nv12(4, 4, nv12_bytes, 1_000, ActiveBackend::Wgc);
+        let out = normalize_capture_frame(&nv12, 4, 4, PipePixelFormat::Bgra, &mut scratch);
+        assert_eq!(out.len(), 4 * 4 * 4);
+        assert!(out.chunks_exact(4).all(|px| px == [255, 255, 255, 255]));
     }
 }
