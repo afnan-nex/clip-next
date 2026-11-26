@@ -260,7 +260,7 @@ impl HistoryStore for JsonHistoryStore {
             })?;
 
         let new_path = entry.file_path.with_file_name(&validated_name);
-        if new_path.exists() {
+        if !paths_match(&entry.file_path, &new_path) && new_path.exists() {
             return Err(StorageError::InvalidPath {
                 path: new_path,
                 reason: "destination file already exists".to_owned(),
@@ -274,15 +274,19 @@ impl HistoryStore for JsonHistoryStore {
             });
         }
 
-        fs::rename(&entry.file_path, &new_path)?;
+        let old_path = entry.file_path.clone();
+        fs::rename(&old_path, &new_path)?;
         entry.filename = validated_name;
         if let Some(ext) = new_path.extension().and_then(|e| e.to_str()) {
             entry.format = ext.to_ascii_lowercase();
         }
-        entry.file_path = new_path;
+        entry.file_path = new_path.clone();
         let updated = entry.clone();
 
-        save_history_atomic(&self.path, &entries)?;
+        if let Err(err) = save_history_atomic(&self.path, &entries) {
+            let _ = fs::rename(&new_path, &old_path);
+            return Err(err);
+        }
         Ok(updated)
     }
 
