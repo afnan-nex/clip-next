@@ -34,6 +34,7 @@ pub fn run_app() -> anyhow::Result<()> {
     let ui_ctx_slot: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
     let app = UniversalRecorderApp::launch(paths.clone(), settings.clone(), Arc::clone(&ui_ctx_slot))?;
 
+    let start_minimized = settings.general.start_minimized;
     let native_options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         persistence_path: Some(paths.config_dir().join("ui_state.ron")),
@@ -49,6 +50,10 @@ pub fn run_app() -> anyhow::Result<()> {
         native_options,
         Box::new(move |cc| {
             ui::apply_theme(&cc.egui_ctx, initial_theme);
+            if start_minimized {
+                cc.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
             let _ = ui_ctx_slot.set(cc.egui_ctx.clone());
             let app = app_slot
                 .take()
