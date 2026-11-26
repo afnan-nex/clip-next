@@ -633,6 +633,6 @@ mod tests {
         let nv12 = RawCaptureFrame::new_nv12(4, 4, nv12_bytes, 1_000, ActiveBackend::Wgc);
         let out = normalize_capture_frame(&nv12, 4, 4, PipePixelFormat::Bgra, &mut scratch);
         assert_eq!(out.len(), 4 * 4 * 4);
-        assert!(out.chunks_exact(4).all(|px| px == [255, 255, 255, 255]));
+        assert!(out.as_chunks::<4>().0.iter().all(|px| *px == [255, 255, 255, 255]));
     }
 }
