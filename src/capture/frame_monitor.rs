@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use crate::capture::backend::PipePixelFormat;
 use crate::capture::minimized_capture::MinimizedProbeOutcome;
 use crate::utils::{ActiveBackend, CaptureMetrics, CaptureStatus};
 
@@ -89,6 +90,67 @@ pub fn analyze_bgra_frame(bgra: &[u8], width: u32, height: u32) -> FrameSampleSt
     }
 }
 
+/// Computes a strided 32x32 sampled FNV-1a `u64` hash, mean luma, and `max_channel`
+/// over the studio-range Y plane (`0..width*height`) of a tightly packed NV12 buffer.
+pub fn analyze_nv12_frame(nv12: &[u8], width: u32, height: u32) -> FrameSampleStats {
+    let Some(required_bytes) = PipePixelFormat::Nv12.frame_byte_len(width, height) else {
+        return FrameSampleStats {
+            hash: FNV_OFFSET_BASIS,
+            mean_luma: 0.0,
+            max_channel: 0,
+            is_black: true,
+        };
+    };
+    if nv12.len() < required_bytes {
+        return FrameSampleStats {
+            hash: FNV_OFFSET_BASIS,
+            mean_luma: 0.0,
+            max_channel: 0,
+            is_black: true,
+        };
+    }
+
+    let step_x = (width / SAMPLE_GRID_SIZE).max(1);
+    let step_y = (height / SAMPLE_GRID_SIZE).max(1);
+
+    let mut hash = FNV_OFFSET_BASIS;
+    let mut luma_sum = 0.0_f64;
+    let mut max_channel = 0_u8;
+    let mut sample_count = 0_u64;
+
+    let mut y = 0_u32;
+    while y < height {
+        let row_offset = (y as usize) * (width as usize);
+        let mut x = 0_u32;
+        while x < width {
+            let y_val = nv12[row_offset + (x as usize)];
+            hash ^= u64::from(y_val);
+            hash = hash.wrapping_mul(FNV_PRIME);
+
+            luma_sum += f64::from(y_val);
+            max_channel = max_channel.max(y_val);
+            sample_count += 1;
+
+            x += step_x;
+        }
+        y += step_y;
+    }
+
+    let mean_luma = if sample_count > 0 {
+        (luma_sum / sample_count as f64) as f32
+    } else {
+        0.0
+    };
+    let is_black = mean_luma < 18.0 && max_channel < 24;
+
+    FrameSampleStats {
+        hash,
+        mean_luma,
+        max_channel,
+        is_black,
+    }
+}
+
 /// Evaluates QPC timestamps, sampled pixel hashes, and black-frame luma to drive all 6
 /// `CaptureStatus` states (`CAP-04`, `D-02`, `D-03`).
 #[derive(Debug, Clone)]
@@ -164,6 +226,29 @@ impl FrameFreshnessMonitor {
         is_minimized: bool,
         backend: ActiveBackend,
     ) -> CaptureStatus {
+        self.on_frame_with_format(
+            bgra,
+            width,
+            height,
+            qpc_hns,
+            is_minimized,
+            backend,
+            PipePixelFormat::Bgra,
+        )
+    }
+
+    /// Processes an incoming frame in the specified [`PipePixelFormat`] and returns the updated `CaptureStatus`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_frame_with_format(
+        &mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        qpc_hns: u64,
+        is_minimized: bool,
+        backend: ActiveBackend,
+        format: PipePixelFormat,
+    ) -> CaptureStatus {
         let was_minimized = self.is_minimized;
         self.is_minimized = is_minimized;
         self.active_backend = backend;
@@ -177,7 +262,10 @@ impl FrameFreshnessMonitor {
         self.frame_timestamps.push_back(qpc_hns);
         self.prune_fps_window(qpc_hns);
 
-        let stats = analyze_bgra_frame(bgra, width, height);
+        let stats = match format {
+            PipePixelFormat::Bgra => analyze_bgra_frame(data, width, height),
+            PipePixelFormat::Nv12 => analyze_nv12_frame(data, width, height),
+        };
         let hash_changed = self.last_hash != Some(stats.hash);
 
         if !is_minimized {
@@ -514,5 +602,68 @@ mod tests {
             CaptureStatus::Active
         );
         assert!(monitor.should_probe_minimized(t3 + MINIMIZED_PROBE_THRESHOLD_HNS, true));
+    }
+
+    fn solid_nv12(width: u32, height: u32, y: u8, u: u8, v: u8) -> Vec<u8> {
+        let y_len = (width * height) as usize;
+        let uv_len = y_len / 2;
+        let mut buf = Vec::with_capacity(y_len + uv_len);
+        buf.resize(y_len, y);
+        for _ in 0..(uv_len / 2) {
+            buf.push(u);
+            buf.push(v);
+        }
+        buf
+    }
+
+    #[test]
+    fn analyze_nv12_frame_detects_black_and_distinct_frames() {
+        let studio_black = solid_nv12(64, 64, 16, 128, 128);
+        let zero_black = solid_nv12(64, 64, 0, 128, 128);
+        let bright = solid_nv12(64, 64, 180, 128, 128);
+        let mut mutated = bright.clone();
+        mutated[0] = 200;
+
+        let black_stats = analyze_nv12_frame(&studio_black, 64, 64);
+        let zero_stats = analyze_nv12_frame(&zero_black, 64, 64);
+        let bright_stats = analyze_nv12_frame(&bright, 64, 64);
+        let mutated_stats = analyze_nv12_frame(&mutated, 64, 64);
+
+        assert!(black_stats.is_black);
+        assert!(zero_stats.is_black);
+        assert!(!bright_stats.is_black);
+        assert!(bright_stats.mean_luma >= 179.0);
+        assert_ne!(bright_stats.hash, mutated_stats.hash);
+
+        // Truncated NV12 buffer is safely treated as black without panicking.
+        let truncated = vec![200u8; 64];
+        assert!(analyze_nv12_frame(&truncated, 64, 64).is_black);
+
+        // on_frame_with_format dispatches NV12 accurately while minimized.
+        let mut monitor = FrameFreshnessMonitor::new();
+        assert_eq!(
+            monitor.on_frame_with_format(
+                &bright,
+                64,
+                64,
+                100_000_000,
+                true,
+                ActiveBackend::Wgc,
+                PipePixelFormat::Nv12
+            ),
+            CaptureStatus::Active
+        );
+        assert_eq!(
+            monitor.on_frame_with_format(
+                &studio_black,
+                64,
+                64,
+                100_000_000 + FROZEN_THRESHOLD_HNS,
+                true,
+                ActiveBackend::Wgc,
+                PipePixelFormat::Nv12
+            ),
+            CaptureStatus::Frozen
+        );
     }
 }

@@ -1,6 +1,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::capture::backend::PipePixelFormat;
 use crate::utils::PreviewFrame;
 
 /// Maximum preview width in pixels (D-05).
@@ -72,6 +73,66 @@ pub fn downscale_bgra_to_rgba(
             rgba[dst_idx + 1] = src_bgra[src_idx + 1]; // G
             rgba[dst_idx + 2] = src_bgra[src_idx]; // B
             rgba[dst_idx + 3] = src_bgra[src_idx + 3]; // A
+        }
+    }
+
+    Some(PreviewFrame {
+        width: dst_w,
+        height: dst_h,
+        rgba,
+    })
+}
+
+/// Downscales a tightly packed studio-range BT.709 NV12 buffer to at most `(max_w, max_h)`
+/// preserving aspect ratio and converting `(Y, U, V)` samples to unmultiplied RGBA32.
+pub fn downscale_nv12_to_rgba(
+    src_nv12: &[u8],
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+) -> Option<PreviewFrame> {
+    let required_src_bytes = PipePixelFormat::Nv12.frame_byte_len(src_w, src_h)?;
+    if src_nv12.len() < required_src_bytes {
+        return None;
+    }
+
+    let (dst_w, dst_h) = compute_preview_dimensions(src_w, src_h, max_w, max_h)?;
+    let dst_pixel_count = (dst_w as usize).checked_mul(dst_h as usize)?;
+    let dst_bytes = dst_pixel_count.checked_mul(4)?;
+    let mut rgba = vec![0u8; dst_bytes];
+
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let y_plane_len = sw * sh;
+
+    for dy in 0..dh {
+        let sy = (dy * sh) / dh;
+        let y_row_base = sy * sw;
+        let uv_row_base = y_plane_len + (sy / 2) * sw;
+        let dst_row_base = dy * dw;
+
+        for dx in 0..dw {
+            let sx = (dx * sw) / dw;
+            let y_val = src_nv12[y_row_base + sx] as f32;
+            let uv_idx = uv_row_base + (sx / 2) * 2;
+            let u_val = src_nv12[uv_idx] as f32 - 128.0;
+            let v_val = src_nv12[uv_idx + 1] as f32 - 128.0;
+
+            let c = 1.164_383_6 * (y_val - 16.0);
+            let r = (c + 1.792_741 * v_val).round().clamp(0.0, 255.0) as u8;
+            let g = (c - 0.213_249 * u_val - 0.532_909 * v_val)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let b = (c + 2.112_402 * u_val).round().clamp(0.0, 255.0) as u8;
+
+            let dst_idx = (dst_row_base + dx) * 4;
+            rgba[dst_idx] = r;
+            rgba[dst_idx + 1] = g;
+            rgba[dst_idx + 2] = b;
+            rgba[dst_idx + 3] = 255;
         }
     }
 
@@ -246,5 +307,35 @@ mod tests {
             rgba: vec![9, 9, 9, 255],
         }));
         assert!(slot.take_if_dirty().is_none());
+    }
+
+    #[test]
+    fn downscale_nv12_converts_bt709_colors_and_rejects_short_buffer() {
+        // 4x2 pure red in studio-range BT.709 NV12: Y=63, U=102, V=240
+        let mut nv12 = vec![63u8; 8];
+        nv12.extend_from_slice(&[102, 240, 102, 240]);
+
+        let frame = downscale_nv12_to_rgba(&nv12, 4, 2, PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT)
+            .expect("valid NV12 buffer should convert");
+        assert_eq!(frame.width, 4);
+        assert_eq!(frame.height, 2);
+        assert_eq!(frame.rgba.len(), 4 * 2 * 4);
+        assert!(frame.rgba[0] >= 250);
+        assert!(frame.rgba[1] <= 5);
+        assert!(frame.rgba[2] <= 5);
+        assert_eq!(frame.rgba[3], 255);
+
+        // Downscaling 1920x1080 NV12 preserves 16:9 aspect ratio <= 960x540
+        let hd_nv12 = vec![128u8; 1920 * 1080 * 3 / 2];
+        let hd_frame =
+            downscale_nv12_to_rgba(&hd_nv12, 1920, 1080, PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT)
+                .expect("1080p NV12 should downscale");
+        assert_eq!(hd_frame.width, 960);
+        assert_eq!(hd_frame.height, 540);
+
+        // Truncated buffer returns None
+        assert!(downscale_nv12_to_rgba(&nv12[..8], 4, 2, 960, 540).is_none());
+        // Odd dimensions return None
+        assert!(downscale_nv12_to_rgba(&nv12, 3, 2, 960, 540).is_none());
     }
 }
