@@ -65,18 +65,41 @@ pub fn render(
                 }
 
                 if snapshot.recording_state.is_active() {
+                    let tel = &snapshot.recording_telemetry;
                     ui.label("·");
                     ui.label(format!(
-                        "{:.1} FPS ({})",
-                        snapshot.recording_telemetry.encoded_fps,
-                        snapshot
-                            .recording_telemetry
-                            .active_encoder
-                            .as_deref()
-                            .unwrap_or("—")
+                        "{:.1} FPS (Dropped: {}, {})",
+                        tel.encoded_fps,
+                        tel.dropped_frames,
+                        tel.active_encoder.as_deref().unwrap_or("—")
                     ));
+                    if tel.width > 0 && tel.height > 0 {
+                        ui.label("·");
+                        ui.label(format!("{}x{}", tel.width, tel.height));
+                    }
+                    ui.label("·");
+                    ui.label(format!("File: {}", format_bytes(tel.file_size_bytes)));
                 }
             });
+
+            ui.add_space(4.0);
+            let destination = snapshot
+                .recording_telemetry
+                .output_path
+                .as_deref()
+                .unwrap_or(&settings.recording.output_directory);
+            let disk_free = snapshot
+                .disk_status
+                .as_ref()
+                .map(|d| format!("{} free", format_bytes(d.available_bytes)))
+                .unwrap_or_else(|| "Disk check pending".to_owned());
+            ui.small(format!(
+                "Format: {} / {} · Destination: {} · Available: {}",
+                settings.recording.format.to_uppercase(),
+                settings.recording.video_codec.to_uppercase(),
+                destination.display(),
+                disk_free
+            ));
         });
         ui.add_space(8.0);
 

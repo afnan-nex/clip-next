@@ -22,12 +22,13 @@ pub fn render(
         ui.label("Appearance, output storage validation, resolved application paths, and encoder diagnostics.");
         ui.add_space(8.0);
 
-        // 1. Appearance / Theme
+        // 1. General (Theme, Language, Startup)
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.strong("Appearance");
+            ui.strong("General");
             ui.separator();
 
+            let mut general_changed = false;
             let previous_theme = settings.general.theme;
             ui.horizontal(|ui| {
                 ui.label("Theme:");
@@ -37,6 +38,40 @@ pub fn render(
 
             if settings.general.theme != previous_theme {
                 apply_theme(ctx, settings.general.theme);
+                general_changed = true;
+            }
+
+            ui.horizontal(|ui| {
+                ui.label("Language:");
+                let prev_lang = settings.general.language.clone();
+                egui::ComboBox::from_id_salt("settings_language_combo")
+                    .selected_text(match settings.general.language.as_str() {
+                        "en" => "English (en)",
+                        other => other,
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut settings.general.language,
+                            "en".to_owned(),
+                            "English (en)",
+                        );
+                    });
+                if settings.general.language != prev_lang {
+                    general_changed = true;
+                }
+            });
+
+            if ui
+                .checkbox(
+                    &mut settings.general.start_minimized,
+                    "Start minimized",
+                )
+                .changed()
+            {
+                general_changed = true;
+            }
+
+            if general_changed {
                 actions.push(UiAction::SaveSettings(Box::new(settings.clone())));
             }
         });
@@ -109,7 +144,229 @@ pub fn render(
 
         ui.add_space(10.0);
 
-        // 3. Resolved Application Paths
+        // 3. Compression Defaults
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.strong("Compression Defaults");
+            ui.separator();
+
+            let mut comp_changed = false;
+            egui::Grid::new("settings_compression_defaults_grid")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Default mode:");
+                    let prev_mode = settings.compression.default_mode.clone();
+                    let mode_label = match settings.compression.default_mode.as_str() {
+                        "target_size" => "Target Size",
+                        "target_quality" => "Target Quality (CRF)",
+                        "reduce_percentage" => "Reduce by %",
+                        "custom_bitrate" => "Custom Bitrate",
+                        other => other,
+                    };
+                    egui::ComboBox::from_id_salt("settings_comp_mode_combo")
+                        .selected_text(mode_label)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut settings.compression.default_mode,
+                                "target_size".to_owned(),
+                                "Target Size",
+                            );
+                            ui.selectable_value(
+                                &mut settings.compression.default_mode,
+                                "target_quality".to_owned(),
+                                "Target Quality (CRF)",
+                            );
+                            ui.selectable_value(
+                                &mut settings.compression.default_mode,
+                                "reduce_percentage".to_owned(),
+                                "Reduce by %",
+                            );
+                            ui.selectable_value(
+                                &mut settings.compression.default_mode,
+                                "custom_bitrate".to_owned(),
+                                "Custom Bitrate",
+                            );
+                        });
+                    if settings.compression.default_mode != prev_mode {
+                        comp_changed = true;
+                    }
+                    ui.end_row();
+
+                    ui.label("Default target size:");
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut settings.compression.target_size)
+                                    .range(1..=100_000)
+                                    .speed(5),
+                            )
+                            .changed()
+                        {
+                            comp_changed = true;
+                        }
+                        let prev_unit = settings.compression.target_unit.clone();
+                        egui::ComboBox::from_id_salt("settings_comp_unit_combo")
+                            .selected_text(settings.compression.target_unit.to_uppercase())
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut settings.compression.target_unit,
+                                    "MB".to_owned(),
+                                    "MB",
+                                );
+                                ui.selectable_value(
+                                    &mut settings.compression.target_unit,
+                                    "GB".to_owned(),
+                                    "GB",
+                                );
+                            });
+                        if settings.compression.target_unit != prev_unit {
+                            comp_changed = true;
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Default audio bitrate:");
+                    let prev_ab = settings.compression.audio_bitrate;
+                    egui::ComboBox::from_id_salt("settings_comp_audio_bitrate_combo")
+                        .selected_text(format!("{} kbps", settings.compression.audio_bitrate))
+                        .show_ui(ui, |ui| {
+                            for kbps in [96_u32, 128, 192, 256] {
+                                ui.selectable_value(
+                                    &mut settings.compression.audio_bitrate,
+                                    kbps,
+                                    format!("{kbps} kbps"),
+                                );
+                            }
+                        });
+                    if settings.compression.audio_bitrate != prev_ab {
+                        comp_changed = true;
+                    }
+                    ui.end_row();
+
+                    ui.label("Size safety margin:");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut settings.compression.safety_margin_percent)
+                                .range(0.0..=25.0)
+                                .speed(0.1)
+                                .suffix("%"),
+                        )
+                        .changed()
+                    {
+                        comp_changed = true;
+                    }
+                    ui.end_row();
+                });
+
+            if comp_changed {
+                actions.push(UiAction::SaveSettings(Box::new(settings.clone())));
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // 4. Advanced & Diagnostics
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.strong("Advanced & Diagnostics");
+            ui.separator();
+
+            let mut adv_changed = false;
+            if ui
+                .checkbox(
+                    &mut settings.advanced.preview_enabled,
+                    "Enable live capture preview",
+                )
+                .changed()
+            {
+                actions.push(UiAction::SetPreviewEnabled(
+                    settings.advanced.preview_enabled,
+                ));
+                adv_changed = true;
+            }
+
+            ui.horizontal(|ui| {
+                ui.label("Hardware encoding preference:");
+                let prev_hw = settings.advanced.hardware_encoding.clone();
+                let hw_label = match settings.advanced.hardware_encoding.as_str() {
+                    "auto" => "Auto (Best Available)",
+                    "nvenc" => "NVIDIA NVENC",
+                    "qsv" => "Intel Quick Sync",
+                    "amf" => "AMD AMF",
+                    "software" => "Software Only (CPU)",
+                    other => other,
+                };
+                egui::ComboBox::from_id_salt("settings_hw_encoding_combo")
+                    .selected_text(hw_label)
+                    .show_ui(ui, |ui| {
+                        for (id, label) in [
+                            ("auto", "Auto (Best Available)"),
+                            ("nvenc", "NVIDIA NVENC"),
+                            ("qsv", "Intel Quick Sync"),
+                            ("amf", "AMD AMF"),
+                            ("software", "Software Only (CPU)"),
+                        ] {
+                            ui.selectable_value(
+                                &mut settings.advanced.hardware_encoding,
+                                id.to_owned(),
+                                label,
+                            );
+                        }
+                    });
+                if settings.advanced.hardware_encoding != prev_hw {
+                    adv_changed = true;
+                }
+            });
+
+            if adv_changed {
+                actions.push(UiAction::SaveSettings(Box::new(settings.clone())));
+            }
+
+            ui.add_space(4.0);
+            if ui.button("Open Logs Folder").clicked() {
+                actions.push(UiAction::OpenLogsFolder);
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // 5. Keyboard Shortcuts Reference Card
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.strong("Keyboard Shortcuts");
+            ui.separator();
+
+            egui::Grid::new("settings_shortcuts_grid")
+                .num_columns(2)
+                .spacing([16.0, 4.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.monospace("F9");
+                    ui.label("Start / Stop recording");
+                    ui.end_row();
+
+                    ui.monospace("F10");
+                    ui.label("Pause / Resume recording");
+                    ui.end_row();
+
+                    ui.monospace("Ctrl+1..7");
+                    ui.label("Switch between navigation views");
+                    ui.end_row();
+
+                    ui.monospace("Ctrl+T");
+                    ui.label("Toggle Dark / Light theme");
+                    ui.end_row();
+
+                    ui.monospace("Esc");
+                    ui.label("Dismiss open modal or recording notice");
+                    ui.end_row();
+                });
+        });
+
+        ui.add_space(10.0);
+
+        // 6. Resolved Application Paths
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.strong("Resolved Storage & Binary Paths");

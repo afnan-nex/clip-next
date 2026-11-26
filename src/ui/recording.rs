@@ -148,24 +148,42 @@ pub fn render(
 
             ui.add_space(6.0);
             let tel = &snapshot.recording_telemetry;
+            let res_label = if tel.width > 0 && tel.height > 0 {
+                format!("{}x{}", tel.width, tel.height)
+            } else {
+                "—".to_owned()
+            };
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Encoded FPS: {:.1}", tel.encoded_fps));
                 ui.label("·");
                 ui.label(format!("Dropped Frames: {}", tel.dropped_frames));
                 ui.label("·");
+                ui.label(format!("Resolution: {res_label}"));
+                ui.label("·");
                 ui.label(format!(
                     "Encoder: {}",
                     tel.active_encoder.as_deref().unwrap_or("—")
                 ));
-                if tel.bytes_written > 0 {
-                    ui.label("·");
-                    ui.label(format!("Size: {}", format_bytes(tel.bytes_written)));
-                }
+                ui.label("·");
+                ui.label(format!("File Size: {}", format_bytes(tel.file_size_bytes)));
             });
 
-            if let Some(out_path) = &tel.output_path {
-                ui.small(format!("Output: {}", out_path.display()));
-            }
+            let destination = tel
+                .output_path
+                .as_deref()
+                .unwrap_or(&settings.recording.output_directory);
+            let disk_free = snapshot
+                .disk_status
+                .as_ref()
+                .map(|d| format!("{} free", format_bytes(d.available_bytes)))
+                .unwrap_or_else(|| "Disk check pending".to_owned());
+            ui.small(format!(
+                "Format: {} / {} · Destination: {} · Available: {}",
+                settings.recording.format.to_uppercase(),
+                settings.recording.video_codec.to_uppercase(),
+                destination.display(),
+                disk_free
+            ));
         });
 
         ui.add_space(8.0);
