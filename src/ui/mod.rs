@@ -795,8 +795,7 @@ pub fn render_active_view(
             actions.extend(compression::render(ui, snapshot, settings, compression_ui));
         }
         NavView::RecordingHistory => {
-            let _ = history_ui;
-            actions.extend(history::render(ui, snapshot));
+            actions.extend(history::render(ui, snapshot, history_ui));
         }
     });
 
