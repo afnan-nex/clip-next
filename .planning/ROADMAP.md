@@ -188,7 +188,20 @@ Plans:
   1. GPU-assisted BGRA-to-NV12 conversion and preview downscaling (with automatic fallback when unsupported or hardware encoder sessions exhaust) sustains 1080p60/high-resolution capture without saturating CPU or pipe bandwidth.
   2. Extended 30+ minute continuous recording soak tests complete with flat bounded memory, `<50 ms` A/V drift, verified audio hot-unplug resilience, and crash-recovery checks on clean Windows x64 environments without system FFmpeg or internet access.
   3. Portable `.zip` archive and standalone Windows x64 installer embed icon/version/PerMonitorV2 metadata and ship `bin/ffmpeg.exe`, `bin/ffprobe.exe`, `bin/licenses/`, and `docs/ffmpeg-licensing.md` cleanly.
-**Plans**: TBD
+**Plans:** 4 plans
+
+Plans:
+**Wave 1**
+- [ ] 08-01-PLAN.md — Tracer: D3D11 Video Processor BGRA-to-NV12 converter, CPU BT.709 fallback, and PipePixelFormat recorder pipeline
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 08-02-PLAN.md — Integrate GPU NV12 conversion and fallback into WGC/DXGI capture backends, freshness/preview, and App coordinator
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 08-03-PLAN.md — Add Win32_System_ProcessStatus and offline soak/endurance verification harness (tests/soak_endurance.rs)
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 08-04-PLAN.md — Embed Windows metadata/manifest via winresource, FFmpeg GPLv3 licensing docs, portable ZIP, and Inno Setup 6 script
 
 ## Progress
 
