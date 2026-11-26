@@ -16,7 +16,7 @@ use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{E_ACCESSDENIED, E_HANDLE, E_INVALIDARG, HMODULE, HWND};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
@@ -309,6 +309,15 @@ fn run_wgc_window_loop(
             let Ok(src_tex) = (unsafe { access.GetInterface::<ID3D11Texture2D>() }) else {
                 continue;
             };
+            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe {
+                src_tex.GetDesc(&mut src_desc);
+            }
+            let copy_w = w.min(src_desc.Width);
+            let copy_h = h.min(src_desc.Height);
+            if copy_w == 0 || copy_h == 0 {
+                continue;
+            }
 
             let target_opt = gpu_target.lock().ok().and_then(|g| *g);
             if let Some(target) = target_opt {
@@ -327,8 +336,8 @@ fn run_wgc_window_loop(
                 if let Some(conv) = video_converter.as_mut() {
                     match conv.convert_bgra_texture_to_nv12(
                         &src_tex,
-                        w,
-                        h,
+                        copy_w,
+                        copy_h,
                         target.width,
                         target.height,
                     ) {
@@ -358,20 +367,42 @@ fn run_wgc_window_loop(
 
             let needs_new_staging = staging_tex
                 .as_ref()
-                .is_none_or(|(sw, sh, _)| *sw != w || *sh != h);
+                .is_none_or(|(sw, sh, _)| *sw != copy_w || *sh != copy_h);
             if needs_new_staging {
-                match create_staging_texture(&d3d_device, w, h) {
-                    Ok(tex) => staging_tex = Some((w, h, tex)),
+                match create_staging_texture(&d3d_device, copy_w, copy_h) {
+                    Ok(tex) => staging_tex = Some((copy_w, copy_h, tex)),
                     Err(err) => {
-                        tracing::warn!(?err, w, h, "Failed to allocate D3D11 staging texture");
+                        tracing::warn!(
+                            ?err,
+                            copy_w,
+                            copy_h,
+                            "Failed to allocate D3D11 staging texture"
+                        );
                         continue;
                     }
                 }
             }
 
             if let Some((_, _, ref staging)) = staging_tex {
+                let src_box = D3D11_BOX {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: copy_w,
+                    bottom: copy_h,
+                    back: 1,
+                };
                 unsafe {
-                    d3d_context.CopyResource(staging, &src_tex);
+                    d3d_context.CopySubresourceRegion(
+                        staging,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &src_tex,
+                        0,
+                        Some(&src_box),
+                    );
                 }
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 let map_res =
@@ -381,8 +412,8 @@ fn run_wgc_window_loop(
                         copy_d3d11_staging_bgra(
                             mapped.pData.cast::<u8>(),
                             mapped.RowPitch,
-                            w,
-                            h,
+                            copy_w,
+                            copy_h,
                         )
                     };
                     unsafe {
@@ -390,9 +421,13 @@ fn run_wgc_window_loop(
                     }
                     if let Ok(bgra) = copy_res {
                         if let Some(target) = target_opt {
-                            if let Ok(nv12) =
-                                bgra_to_nv12_bt709(&bgra, w, h, target.width, target.height)
-                            {
+                            if let Ok(nv12) = bgra_to_nv12_bt709(
+                                &bgra,
+                                copy_w,
+                                copy_h,
+                                target.width,
+                                target.height,
+                            ) {
                                 let _ = frame_tx.try_send(RawCaptureFrame::new_nv12(
                                     target.width,
                                     target.height,
@@ -403,8 +438,8 @@ fn run_wgc_window_loop(
                             }
                         } else {
                             let _ = frame_tx.try_send(RawCaptureFrame::new_bgra(
-                                w,
-                                h,
+                                copy_w,
+                                copy_h,
                                 bgra,
                                 clock.now_hns(),
                                 ActiveBackend::Wgc,
