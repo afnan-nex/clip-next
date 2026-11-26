@@ -260,6 +260,12 @@ impl HistoryStore for JsonHistoryStore {
             })?;
 
         let new_path = entry.file_path.with_file_name(&validated_name);
+        crate::storage::shell::validate_media_extension(&new_path).map_err(|reason| {
+            StorageError::InvalidPath {
+                path: new_path.clone(),
+                reason,
+            }
+        })?;
         if !paths_match(&entry.file_path, &new_path) && new_path.exists() {
             return Err(StorageError::InvalidPath {
                 path: new_path,
@@ -326,6 +332,12 @@ impl HistoryStore for JsonHistoryStore {
                 reason: "selected path is not an existing file".to_owned(),
             });
         }
+        crate::storage::shell::validate_media_extension(&new_path).map_err(|reason| {
+            StorageError::InvalidPath {
+                path: new_path.clone(),
+                reason,
+            }
+        })?;
 
         let _guard = self
             .write_lock

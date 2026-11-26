@@ -12,7 +12,10 @@ pub use paths::{
     AppPaths, DEFAULT_MIN_FREE_BYTES, StorageMode, available_disk_bytes, local_app_data_dir,
     validate_output_directory,
 };
-pub use shell::{shell_open_path, shell_reveal_in_explorer, validate_safe_filename};
+pub use shell::{
+    ALLOWED_MEDIA_EXTENSIONS, shell_open_path, shell_reveal_in_explorer, validate_media_extension,
+    validate_safe_filename,
+};
 
 use std::path::PathBuf;
 

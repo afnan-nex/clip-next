@@ -254,6 +254,10 @@ pub fn render(
                                     // rfd::FileDialog MUST run on the COM STA UI thread.
                                     if ui.button("Locate...").clicked()
                                         && let Some(picked) = rfd::FileDialog::new()
+                                            .add_filter(
+                                                "Media files",
+                                                crate::storage::ALLOWED_MEDIA_EXTENSIONS,
+                                            )
                                             .set_directory(&snapshot.recordings_dir)
                                             .pick_file()
                                     {

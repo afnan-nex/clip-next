@@ -3,9 +3,15 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
+
+/// Safe container/media file extensions allowed for history rename, relink, and `ShellExecuteW` open (`WR-02`).
+pub const ALLOWED_MEDIA_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "avi", "ts", "m4v"];
 
 const WINDOWS_RESERVED_DEVICES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -70,11 +76,48 @@ pub fn validate_safe_filename(input: &str, expected_ext: &str) -> Result<String,
     Ok(final_name)
 }
 
-/// Open a file or directory using Win32 `ShellExecuteW` (`"open"`) without shell interpolation (`T-07-01`).
+/// Validate that `path` has an allowed media extension (`WR-02`).
+pub fn validate_media_extension(path: &Path) -> Result<(), String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    if let Some(ext) = ext
+        && ALLOWED_MEDIA_EXTENSIONS.contains(&ext.as_str())
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "Unsupported media file extension for '{}'. Allowed: {}.",
+        path.display(),
+        ALLOWED_MEDIA_EXTENSIONS.join(", ")
+    ))
+}
+
+struct ComApartmentGuard(bool);
+
+impl Drop for ComApartmentGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// Open a media file or directory using Win32 `ShellExecuteW` (`"open"`) without shell interpolation (`T-07-01`).
+///
+/// Initializes COM (`COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE`) on the calling thread
+/// and restricts non-directory targets to [`ALLOWED_MEDIA_EXTENSIONS`] (`WR-02`).
 pub fn shell_open_path(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("Path does not exist: {}", path.display()));
     }
+    if !path.is_dir() {
+        validate_media_extension(path)?;
+    }
+
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    let _com_guard = ComApartmentGuard(com_hr.is_ok());
 
     let wide: Vec<u16> = OsStr::new(path)
         .encode_wide()
