@@ -1,1 +1,0 @@
-{"content":"x86_64-pc-windows-msvc requires MSVC Build Tools (link.exe/cl.exe/rc.exe) and Windows 10/11 SDK alongside rustup. winget install Microsoft.VisualStudio.2022.BuildTools with VCTools --includeRecommended requires Administrator/UAC elevation.","source":"web","provider":"websearch","confidence":"MEDIUM","fetched_at":"2026-11-25T10:24:45.899Z","ttl":86400000,"kind":"web"}

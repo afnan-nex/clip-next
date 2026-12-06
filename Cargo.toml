@@ -1,78 +1,30 @@
-[package]
-name = "universal-recorder"
+[workspace]
+resolver = "2"
+members = [
+    "crates/app-core",
+    "crates/app-platform",
+    "src-tauri",
+]
+
+[workspace.package]
 version = "0.1.0"
-edition = "2024"
-rust-version = "1.95"
-description = "Lightweight native Windows x64 window & display recorder with WASAPI audio and bundled FFmpeg target-size compression"
-license = "GPL-3.0-or-later"
+edition = "2021"
+license = "MIT"
 
-[lib]
-name = "universal_recorder"
-path = "src/lib.rs"
-
-[[bin]]
-name = "universal-recorder"
-path = "src/main.rs"
-
-[dependencies]
-# Native immediate-mode GUI (wgpu DX12 default + RON state persistence + accessibility)
-eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "persistence", "default_fonts", "accesskit"] }
-egui = "0.37.0"
-egui_extras = "0.37.0"
-
-# Official Microsoft Win32 / COM / WinRT API bindings
-windows = { version = "0.62.2", features = [
-    "Foundation",
-    "Foundation_Metadata",
-    "Graphics_Capture",
-    "Graphics_DirectX",
-    "Graphics_DirectX_Direct3D11",
-    "Win32_Foundation",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Dwm",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_Graphics_Gdi",
-    "Win32_Security",
-    "Win32_Storage_FileSystem",
-    "Win32_Storage_Xps",
-    "Win32_System_Com",
-    "Win32_System_Performance",
-    "Win32_System_Threading",
-    "Win32_System_WinRT",
-    "Win32_System_WinRT_Direct3D11",
-    "Win32_System_WinRT_Graphics_Capture",
-    "Win32_UI_HiDpi",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
-] }
-
-# Async subprocess orchestration & structured cancellation
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "process", "io-util", "sync", "time", "net", "macros"] }
-tokio-util = "0.7.20"
-crossbeam-channel = "0.5.17"
-
-# Serialization, diagnostics & utilities
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
-tracing-appender = "0.2.5"
-anyhow = "1.0.105"
-thiserror = "2.0.21"
-chrono = { version = "0.4.45", features = ["serde"] }
-rfd = "0.18.0"
-bytemuck = "1.25.2"
-
-# Independent WASAPI audio capture, lock-free ring buffer, and resampling
-wasapi = "0.27.0"
-rubato = "5.1.0"
-audioadapter-buffers = "5.1.1"
-ringbuf = "0.6.0"
-
-[dev-dependencies]
-tempfile = "3.27.0"
-
-[build-dependencies]
-winresource = "0.1.31"
+[workspace.dependencies]
+anyhow = "1.0"
+arboard = "3.4"
+chrono = { version = "0.4", features = ["serde"] }
+directories = "5.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.40", features = ["rt-multi-thread", "sync", "time", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ts-rs = { version = "10.0", features = ["chrono-impl"] }
+url = "2.5"
+uuid = { version = "1.10", features = ["v4", "serde"] }

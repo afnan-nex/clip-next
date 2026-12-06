@@ -1,19 +1,17 @@
-# Build artifacts
+# Rust
 /target/
-/dist/
-*.pdb
+**/*.rs.bk
 
-# Staged FFmpeg/FFprobe binaries (licenses/ remains tracked for GPL compliance)
-/bin/*.exe
+# Node / Frontend
+ui-web/node_modules/
+ui-web/dist/
+ui-web/.vite/
 
-# Runtime & user directories
-/logs/
-/temp/
-/recordings/
-/config/*.json
-/config/*.ron
-
-# IDE / OS artifacts
-.vs/
-*.user
+# OS
+.DS_Store
 Thumbs.db
+
+# Local DB / User data
+*.db
+*.db-wal
+*.db-shm
